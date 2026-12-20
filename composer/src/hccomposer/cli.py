@@ -18,7 +18,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from hccomposer import discovery, drafters, hardware, host_profile, linkprobe, onboard, policy_tune, recommend, service, strata_sdk
+from hccomposer import (
+    discovery,
+    drafters,
+    hardware,
+    host_profile,
+    linkprobe,
+    native_draft,
+    onboard,
+    policy_tune,
+    recommend,
+    service,
+)
 from hccomposer.engine import OpenAICompletions, bench, cost_from_bench, kv_handoff
 from hccomposer.hardware import probe_host
 from hccomposer.parity import ParityLedger, run_parity_gate
@@ -151,6 +162,34 @@ def _draft_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-auto-draft", action="store_true", help="skip Hugging Face drafter discovery")
 
 
+def _native_dflash2_running(weights: Path) -> str | None:
+    """First live bus engine that natively drafts this model with DFlash2, or None.
+
+    Only an *advertised* native DFlash2 capability (hccomposer.native_draft)
+    counts: an engine serving the model but advertising nothing never
+    suppresses local drafter discovery, so double speculation stays
+    impossible by default."""
+    stem = weights.stem.lower()
+    for url in discovery.default_endpoint_urls():
+        engine = discovery.probe_endpoint(
+            url, clock=time.monotonic, now=lambda: datetime.now(UTC),
+            timeout_s=discovery.HEALTH_TIMEOUT_S,
+        )
+        if engine.family not in (*native_draft.NATIVE_DRAFT_FAMILIES, "tensorfold"):
+            continue
+        if not engine.healthy or not any(
+            stem and (stem in m.lower() or Path(m).stem.lower() == stem) for m in engine.models
+        ):
+            continue
+        caps = engine.capabilities or {}
+        if "dflash2" not in tuple(caps.get("spec_mechanisms") or ()):
+            continue
+        if not (caps.get("delegation") or {}).get("delegate_speculation"):
+            continue
+        return f"{engine.family} @ {engine.url}"
+    return None
+
+
 def _draft_args(model: Path, args: argparse.Namespace) -> list[str]:
     if args.no_auto_draft or os.environ.get("LS_DFLASH2_DRAFT") or model.suffix.lower() != ".gguf":
         return []
@@ -160,17 +199,6 @@ def _draft_args(model: Path, args: argparse.Namespace) -> list[str]:
         if row["gguf"]:
             flags.extend(["--draft-candidate", row["spec"], row["gguf"]])
     return flags
-
-
-def _launch_door(cmd: list[str]) -> int:
-    try:
-        if sys.platform == "win32":
-            return subprocess.run(cmd).returncode
-        os.execv(cmd[0], cmd)
-    except OSError as error:
-        print(f"splice: {error}", file=sys.stderr)
-        return 1
-    return 0
 
 
 def _tune(args: argparse.Namespace) -> int:
@@ -186,7 +214,12 @@ def _tune(args: argparse.Namespace) -> int:
     if args.model:
         model = Path(args.model).absolute()
         cmd += ["--model", str(model), *_draft_args(model, args)]
-    return _launch_door(cmd)
+    try:
+        os.execv(binary, cmd)
+    except OSError as error:
+        print(f"splice: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _engines_tune(args: argparse.Namespace) -> int:
@@ -523,15 +556,14 @@ def _splice_core() -> str | None:
     env = os.environ.get("SPLICE_CORE_BIN")
     if env and os.path.isfile(env):
         return env
-    name = "splice-core.exe" if sys.platform == "win32" else "splice-core"
-    if found := shutil.which(name):
+    if found := shutil.which("splice-core"):
         return found
-    core = Path(__file__).resolve().parents[3] / "layer-splice/native/splice-core/zig-out/bin" / name
+    core = Path(__file__).resolve().parents[3] / "layer-splice/native/splice-core/zig-out/bin/splice-core"
     return str(core) if core.is_file() else None
 
 
 def _engine_door() -> str:
-    name = "splice-engine-door.exe" if sys.platform == "win32" else "splice-engine-door"
+    name = "splice-engine-door"
     if binary := shutil.which(name):
         return binary
     # Resolve the checkout relative to this installation, never the working directory.
@@ -637,10 +669,11 @@ def _splice_serve(args: argparse.Namespace) -> int:
             "For managed decode run `splice up MODEL.gguf` (docs/standing-service.md).",
             file=sys.stderr,
         )
-        return _launch_door([binary, str(args.config), args.bind, str(args.port)])
+        os.execv(binary, [binary, str(args.config), args.bind, str(args.port)])
     except (OSError, ValueError, KeyError, AttributeError, TypeError, subprocess.CalledProcessError) as error:
         print(f"splice: {error}", file=sys.stderr)
         return 1
+    return 0
 
 
 def _context(text: str) -> int:
@@ -711,11 +744,24 @@ def _up_model(argv: Sequence[str]) -> int:
     if managed:
         if args.meta_weights or args.tier2_shm:
             parser.error("--draft-spec/--draft-model start managed decode, which replaces Neural Reflex and Conductor")
+        if args.draft_spec or args.draft_model:
+            native = _native_dflash2_running(args.weights)
+            if native:
+                print(f"splice: WARNING {native} natively drafts DFlash2 for this model; "
+                      "--draft-spec/--draft-model stack a second speculator on top of it", file=sys.stderr)
         cmd.extend(managed)
     else:
         cmd.extend(["--metacontroller", "on" if args.meta_weights else "online"])
         if not args.meta_weights and not args.tier2_shm:
-            cmd.extend(_draft_args(args.weights, args))
+            native = _native_dflash2_running(args.weights)
+            if native and (args.draft_spec or args.draft_model):
+                print(f"splice: WARNING {native} natively drafts DFlash2 for this model; "
+                      "--draft-spec/--draft-model stack a second speculator on top of it", file=sys.stderr)
+            if native and not (args.draft_spec or args.draft_model):
+                print(f"splice: {native} natively drafts DFlash2 for this model; skipping local "
+                      "drafter discovery — decoding delegates to its native speculation", file=sys.stderr)
+            else:
+                cmd.extend(_draft_args(args.weights, args))
     if args.meta_weights:
         cmd.extend(["--splice-only", "--meta-weights", args.meta_weights])
     if args.tier2_shm:
@@ -728,7 +774,12 @@ def _up_model(argv: Sequence[str]) -> int:
         cmd.append("--retune")
     if args.dry_run:
         cmd.append("--dry-run")
-    return _launch_door(cmd)
+    try:
+        os.execv(binary, cmd)
+    except OSError as error:
+        print(f"splice: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _managed_engine(name: str, engine: dict[str, Any]) -> tuple[Path | None, str]:
@@ -856,26 +907,7 @@ def _up(args: argparse.Namespace) -> int:
 
 def _install(args: argparse.Namespace) -> int:
     """The same prepare, then the platform service files: systemd user
-    units on Linux, launchd agents on macOS. --dry-run prints the plan.
-    `splice install strata` instead patches and builds the Strata SDK for
-    the managed-decode worker (docs/standing-service.md without the manual
-    git apply + cmake steps)."""
-    if getattr(args, "target", None) == "strata":
-        src = getattr(args, "strata_src", None) or os.environ.get("STRATA")
-        if not src:
-            print("splice install strata: pass --strata-src or set STRATA to a clean "
-                  "Strata checkout", file=sys.stderr)
-            return 2
-        plan, rc = strata_sdk.install(
-            Path(src),
-            cuda_arch_arg=getattr(args, "cuda_arch", None),
-            jobs=args.jobs,
-            no_build=args.no_build,
-            dry_run=args.dry_run,
-        )
-        if plan is not None:
-            _emit(plan)
-        return rc
+    units on Linux, launchd agents on macOS. --dry-run prints the plan."""
     deploy = service.deploy_dir(args.deploy)
     if deploy is None:
         print(
@@ -1415,24 +1447,6 @@ def _parser() -> argparse.ArgumentParser:
     command = commands.add_parser(
         "install",
         help="the same prepare, then the platform service: systemd user units on Linux, launchd on macOS",
-    )
-    command.add_argument(
-        "target",
-        nargs="?",
-        choices=("strata",),
-        help="strata: detect+apply the Strata SDK patches and rebuild the managed-decode worker "
-        "(no manual git apply / cmake steps)",
-    )
-    command.add_argument(
-        "--strata-src", type=Path, help="Strata checkout root (default: $STRATA); "
-        "verified against " + strata_sdk.STRATA_PINNED[:12],
-    )
-    command.add_argument(
-        "--cuda-arch", help="Q4LITE_CUDA_ARCH (default: the GPU's compute capability, else 86)",
-    )
-    command.add_argument("--jobs", type=int, default=8, help="parallel build jobs (default: 8)")
-    command.add_argument(
-        "--no-build", action="store_true", help="apply the patches only; skip the cmake/make/zig builds",
     )
     command.add_argument(
         "--deploy", type=Path, help="the service-template dir; default is the packaged hccomposer/deploy"

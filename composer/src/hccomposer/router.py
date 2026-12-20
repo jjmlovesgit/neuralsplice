@@ -39,18 +39,18 @@ import uuid
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from .http_limits import LimitedHandler, LimitedServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TypeVar, assert_never
 
+from hccomposer import native_draft, tensorfold, yasakani
 from hccomposer.engine import KV_SLOT, complete_json, complete_native_json, json_object, positive_count, post_json
 from hccomposer.handoff import HANDOFF_MODEL, HandoffError, HandoffRouter, Node, http_node, stream_frames
 from hccomposer.parity import ParityLedger
 from hccomposer.planfile import load_modes
 from hccomposer.planner import Estimate, Mode, Request, Single, SpecFabric, XKVBridge, choose, estimate
-from hccomposer import tensorfold
-from hccomposer import yasakani
+
+from .http_limits import LimitedHandler, LimitedServer
 
 AUTO = "composer"
 TIMEOUT_S = 600.0  # one engine call
@@ -417,6 +417,13 @@ class Router:
                             (r for r in deleg.reasons if "speculation" in r),
                             "yasakani native speculation active; delegating to prevent double-speculation",
                         )
+                if target_ep.family in native_draft.NATIVE_DRAFT_FAMILIES:
+                    deleg = native_draft.delegation_from_mapping(target_ep.capabilities, target_ep.family)
+                    if deleg is not None and deleg.delegate_speculation:
+                        return next(
+                            (r for r in deleg.reasons if "speculation" in r),
+                            f"{target_ep.family} native speculation active; delegating to prevent double-speculation",
+                        )
                 return None
             case _:
                 assert_never(mode)
@@ -509,7 +516,7 @@ class Router:
         A changed prefix digest is a different lease; an expired or dropped
         lease re-fills with a new generation.
         """
-        digest = hashlib.sha256(bytes().join(i.to_bytes(4, "little") for i in root_ids)).hexdigest()[:16]
+        digest = hashlib.sha256(b"".join(i.to_bytes(4, "little") for i in root_ids)).hexdigest()[:16]
         key = (session, digest)
         now = time.monotonic()
         with self._retry_lock:
@@ -614,7 +621,7 @@ class Router:
                 return None
 
     def _root_owner(self, session: str, root_ids: Sequence[int]) -> str | None:
-        digest = hashlib.sha256(bytes().join(i.to_bytes(4, "little") for i in root_ids)).hexdigest()[:16]
+        digest = hashlib.sha256(b"".join(i.to_bytes(4, "little") for i in root_ids)).hexdigest()[:16]
         with self._retry_lock:
             lease = self._roots.get((session, digest))
         return lease.engine if lease and lease.expires_at > time.monotonic() else None
