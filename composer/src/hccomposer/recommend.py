@@ -764,6 +764,19 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
         ),
     },
     "nvidia-cuda": {
+        "inkling": (
+            RankedEngine(
+                "tensorfold", "v1.4.7+ native MTP/DFlash2 on CUDA with zero-conflict delegation", "upstream",
+            ),
+            RankedEngine(
+                "betelgeuse", "DFlash2 MXFP4 draft (sagittarius-a) for Qwen4-35B-A3B targets; SM86 binary", "upstream",
+            ),
+            RankedEngine(
+                "llamacpp",
+                "native --spec-type draft-dflash2 measured 1.304x/1.298x plain on DGX Spark GB10",
+                "receipt", gain=1.304, gain_scope="GB10 DFlash2 managed decode vs plain (held-out, ABBA)",
+            ),
+        ),
         # Lead row for a discrete card with <=12 GiB dedicated VRAM — the
         # batched-serving engines' gains need concurrent KV headroom these
         # cards do not have; GGUF quants are the honest fit. Surfaced ahead
@@ -798,6 +811,19 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
                 "upstream",
             ),
             RankedEngine("llamacpp", "portable baseline", "tier1"),
+        ),
+        "inkling": (
+            RankedEngine(
+                "tensorfold", "v1.4.7+ native MTP/DFlash2 on CUDA with zero-conflict delegation", "upstream",
+            ),
+            RankedEngine(
+                "betelgeuse", "DFlash2 MXFP4 draft (sagittarius-a) for Qwen4-35B-A3B targets; SM86 binary", "upstream",
+            ),
+            RankedEngine(
+                "llamacpp",
+                "native --spec-type draft-dflash2 measured 1.304x/1.298x plain on DGX Spark GB10",
+                "receipt", gain=1.304, gain_scope="GB10 DFlash2 managed decode vs plain (held-out, ABBA)",
+            ),
         ),
         "blackwell": (
             RankedEngine(
