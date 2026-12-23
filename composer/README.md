@@ -104,6 +104,9 @@ receipt passed. The router reads the ledger on each request, so a new receipt ta
 split, run `parity` with a server of the decode engine as `--reference`, the router as `--candidate` and the
 split's label as `--candidate-model`.
 
+The ledger keeps the latest receipt of every fingerprint, pass or fail, by the receipt's own `created_at`. Superseded
+receipts are deleted after 30 days, or oldest first once the ledger passes 256 MiB.
+
 A split runs as a slot handoff. The prefill server prefills slot 0 with one output token and
 saves the slot to a file in `slot_dir`. The router checks the file's size against the save reply. The decode
 server restores the file and generates every output token from the restored prompt cache (`id_slot` 0,

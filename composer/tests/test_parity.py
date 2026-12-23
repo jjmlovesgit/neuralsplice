@@ -3,9 +3,12 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import random
+import stat
 import time
 from array import array
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -14,6 +17,7 @@ from hccomposer.parity import (
     DEFAULT_PROMPTS,
     Generation,
     ParityLedger,
+    ParityReceipt,
     compare_prompt,
     fingerprint,
     run_parity_gate,
@@ -424,31 +428,209 @@ def test_gate_default_tie_margin_is_tight():
     assert inspect.signature(run_parity_gate).parameters["tie_margin"].default <= 0.1
 
 
+def _ago(**elapsed) -> str:
+    return (datetime.now(UTC) - timedelta(**elapsed)).isoformat()
+
+
+def _entry(fp: str, passed: bool, created_at: str, note: str = "test") -> ParityReceipt:
+    return ParityReceipt(
+        mode="m", fingerprint=fp, passed=passed, reasons=(), prompts=(), max_new_tokens=1, repeats=2,
+        max_logprob_delta_limit=None, created_at=created_at, tool_version=note,
+    )
+
+
+def _set_mtime(path: Path, **elapsed) -> None:
+    os.utime(path, (time.time() - timedelta(**elapsed).total_seconds(),) * 2)
+
+
 def test_ledger_prunes_by_age_and_size(tmp_path, monkeypatch):
-    from hccomposer.parity import ParityLedger, ParityReceipt
-
-    def make_receipt(fp: str) -> ParityReceipt:
-        return ParityReceipt(
-            mode="single", fingerprint=fp, passed=True, reasons=(),
-            prompts=(), max_new_tokens=1, repeats=1,
-            max_logprob_delta_limit=None, created_at="2026-12-23T00:00:00Z",
-            tool_version="test",
-        )
-
     ledger = ParityLedger(tmp_path)
-    old = [Path(p) for p in (tmp_path / "a.json", tmp_path / "b.json")]
-    for p in old:
-        p.write_bytes(b"x" * 64)
-    stale = time.time() - ParityLedger.MAX_AGE_S - 60
-    for p in old:
-        os.utime(p, (stale, stale))
+    expired = ledger.record(_entry("fp", True, _ago(days=40)))
+    superseded = ledger.record(_entry("fp", False, _ago(hours=2)))
+    latest = ledger.record(_entry("fp", True, _ago(hours=1)))
+    assert [expired.exists(), superseded.exists(), latest.exists()] == [False, True, True]
 
-    ledger.record(make_receipt("fp"))
-    assert not any(p.exists() for p in old), "expired receipts must be pruned on record"
-    assert len(list(tmp_path.glob("*.json"))) == 1
+    # Room for one receipt but not two, so the cap must evict, and must choose.
+    monkeypatch.setattr(ParityLedger, "MAX_BYTES", 300)
+    assert latest.stat().st_size < 300 < superseded.stat().st_size + latest.stat().st_size
+    fresh = ledger.record(_entry("fp2", True, _ago(minutes=1)))
+    assert sorted(tmp_path.iterdir()) == sorted([latest, fresh]), "the superseded receipt goes, the latest ones stay"
+    assert ledger.active_fingerprints() == {"fp", "fp2"}
 
-    # size cap: shrink the ledger budget and add a second receipt
-    monkeypatch.setattr(ParityLedger, "MAX_BYTES", 128)
-    ledger.record(make_receipt("fp2"))
-    total = sum(p.stat().st_size for p in tmp_path.glob("*.json"))
-    assert total <= 128
+
+@pytest.mark.parametrize("cap", [ParityLedger.MAX_BYTES, 1])
+def test_an_old_mtime_on_a_failure_never_revives_the_pass_before_it(tmp_path, monkeypatch, cap):
+    monkeypatch.setattr(ParityLedger, "MAX_BYTES", cap)
+    ledger = ParityLedger(tmp_path)
+    passed = _entry("fp", True, _ago(hours=2))
+    ledger.record(passed)
+    failure = ledger.record(_entry("fp", False, _ago(hours=1)))
+    ledger.record(passed)  # the older pass again, now with the newer mtime
+    _set_mtime(failure, days=400)
+    ledger.record(_entry("other", True, _ago(minutes=1)))
+    assert failure.exists()
+    assert ledger.active_fingerprints() == {"other"}
+
+
+@pytest.mark.parametrize("cap", [ParityLedger.MAX_BYTES, 1])
+def test_the_latest_receipt_never_expires(tmp_path, monkeypatch, cap):
+    """A mode that passed long ago must not switch off because other modes were checked since."""
+    monkeypatch.setattr(ParityLedger, "MAX_BYTES", cap)
+    ledger = ParityLedger(tmp_path)
+    for fp, passed in (("live", True), ("dead", False)):
+        _set_mtime(ledger.record(_entry(fp, passed, _ago(days=400))), days=400)
+    for i in range(5):
+        ledger.record(_entry("busy", bool(i % 2), _ago(minutes=5 - i)))
+    receipts, _ = ledger.load()
+    assert {r["fingerprint"] for r in receipts} == {"live", "dead", "busy"}
+    assert ledger.active_fingerprints() == {"live"}
+
+
+def test_pruning_never_changes_which_fingerprints_are_active(tmp_path, monkeypatch):
+    """Against a history that is never pruned, whatever the order, the mtimes and the cap."""
+    monkeypatch.setattr(os, "fsync", lambda fd: None)  # 960 real ones take most of a minute on a busy disk
+    rng, now = random.Random(323), datetime.now(UTC)
+    for case in range(40):
+        monkeypatch.setattr(ParityLedger, "MAX_BYTES", rng.choice([1, 300, 900, 1 << 20]))
+        ledger, history = ParityLedger(tmp_path / str(case)), {}
+        for step in range(12):
+            fp, passed, age = rng.choice("abc"), rng.random() < 0.5, rng.randrange(80 * 24)
+            path = ledger.record(_entry(fp, passed, (now - timedelta(hours=age)).isoformat(), note=str(step)))
+            assert path.exists(), "record() returned a receipt it had already deleted"
+            _set_mtime(path, hours=rng.randrange(-24, 80 * 24))
+            history[fp] = max(history.get(fp, (-math.inf, False)), (-age, not passed))
+            assert ledger.active_fingerprints() == {fp for fp, (_, failed) in history.items() if not failed}
+
+
+def test_a_late_arriving_older_receipt_is_kept_but_does_not_decide(tmp_path, monkeypatch):
+    monkeypatch.setattr(ParityLedger, "MAX_BYTES", 1)
+    ledger = ParityLedger(tmp_path)
+    ledger.record(_entry("fp", False, _ago(hours=1)))
+    older = ledger.record(_entry("fp", True, _ago(days=90)))
+    assert older.exists()
+    assert ledger.active_fingerprints() == set()
+
+
+@pytest.mark.parametrize("earlier,later", [
+    ("2026-12-07T09:00:00+08:00", "2026-12-07T02:00:00+00:00"),
+    ("2026-12-07T01:00:00Z", "2026-12-07T01:00:00.500000+00:00"),
+    ("2026-12-07T01:00:00", "2026-12-06T22:00:00-05:00"),
+    ("2026-12-07T01:00:00+00:00", "2026-12-07T01:00:00+00:00"),  # a tie goes to the failure
+    ("t", "2026-12-07T01:00:00+00:00"),
+    ("2026-12-07T01:00:00+00:00", "t"),  # an undated failure still blocks
+])
+def test_a_later_failure_wins_however_its_time_is_written(tmp_path, earlier, later):
+    ledger = ParityLedger(tmp_path)
+    for i in range(8):  # file names are hashes, so one try could pass by luck
+        ledger.record(_entry(str(i), True, earlier))
+        ledger.record(_entry(str(i), False, later))
+    assert ledger.active_fingerprints() == set()
+
+
+def test_recording_a_receipt_again_refreshes_and_repairs_it(tmp_path):
+    ledger = ParityLedger(tmp_path)
+    failure = _entry("fp", False, _ago(hours=1))
+    path = ledger.record(failure)
+    data = path.read_bytes()
+    path.write_bytes(b"{}")
+    _set_mtime(path, days=20)
+    assert ledger.record(failure) == path
+    assert path.read_bytes() == data
+    assert time.time() - path.stat().st_mtime < 3600
+
+
+def test_tampered_files_are_the_last_to_go(tmp_path, monkeypatch):
+    ledger = ParityLedger(tmp_path)
+    tampered = tmp_path / "edited.json"
+    tampered.write_bytes(b"x" * 64)
+    _set_mtime(tampered, days=400)
+    superseded = ledger.record(_entry("fp", True, _ago(hours=2)))
+    latest = ledger.record(_entry("fp", True, _ago(hours=1)))
+    assert ledger.load()[1] == [tampered]
+    monkeypatch.setattr(ParityLedger, "MAX_BYTES", latest.stat().st_size + 64)
+    ledger.record(_entry("fp", True, _ago(minutes=30)))
+    assert not superseded.exists() and tampered.exists()
+    monkeypatch.setattr(ParityLedger, "MAX_BYTES", 1)
+    ledger.record(_entry("fp", True, _ago(minutes=1)))
+    assert not tampered.exists()
+
+
+def test_two_writers_of_one_receipt_do_not_share_a_temporary_file(tmp_path, monkeypatch):
+    ledger, receipt, replace = ParityLedger(tmp_path), _entry("fp", True, _ago(hours=1)), os.replace
+
+    def second_writer_gets_in_first(temp, path):
+        monkeypatch.setattr(os, "replace", replace)
+        ledger.record(receipt)
+        return replace(temp, path)
+
+    monkeypatch.setattr(os, "replace", second_writer_gets_in_first)
+    assert list(tmp_path.iterdir()) == [] and [ledger.record(receipt)] == list(tmp_path.iterdir())
+
+
+def test_a_failed_write_leaves_nothing_behind(tmp_path, monkeypatch):
+    def full(*_):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(os, "replace", full)
+    with pytest.raises(OSError, match="no space"):
+        ParityLedger(tmp_path).record(_entry("fp", True, _ago(hours=1)))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_receipt_is_on_disk_before_the_ones_it_supersedes_are_deleted(tmp_path, monkeypatch):
+    """A crash that kept the deletions but lost the new failure, or left it empty, would revive an older pass."""
+    monkeypatch.setattr(ParityLedger, "MAX_BYTES", 1)
+    ledger, steps = ParityLedger(tmp_path), []
+    superseded = ledger.record(_entry("fp", True, _ago(hours=2)))
+    fsync, replace, unlink = os.fsync, os.replace, Path.unlink
+
+    def log_fsync(fd):
+        info = os.fstat(fd)
+        steps.append("sync directory" if stat.S_ISDIR(info.st_mode) else f"sync {info.st_size} bytes")
+        fsync(fd)
+
+    def log_replace(temp, path):
+        steps.append("replace")
+        replace(temp, path)
+
+    def log_unlink(path, missing_ok=False):
+        if path == superseded:
+            steps.append("delete superseded")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "fsync", log_fsync)
+    monkeypatch.setattr(os, "replace", log_replace)
+    monkeypatch.setattr(Path, "unlink", log_unlink)
+    path = ledger.record(_entry("fp", False, _ago(hours=1)))
+    assert steps == [f"sync {path.stat().st_size} bytes", "replace", "sync directory", "delete superseded"]
+
+
+def test_a_leftover_copy_of_a_revoked_pass_is_never_read(tmp_path):
+    """No index, backup or abandoned temporary file may bring back a fingerprint that has failed since."""
+    ledger = ParityLedger(tmp_path)
+    passed = ledger.record(_entry("fp", True, _ago(hours=2)))
+    ledger.record(_entry("fp", False, _ago(hours=1)))
+    for name in ("index.prev", "index.json", f"{passed.stem}.json.prev", f"{passed.stem}.0.tmp"):
+        (tmp_path / name).write_bytes(passed.read_bytes())
+    assert ledger.active_fingerprints() == set()
+    ledger.record(_entry("other", True, _ago(minutes=1)))
+    assert ledger.active_fingerprints() == {"other"}
+
+
+def test_a_receipt_pruned_during_a_read_does_not_expose_the_pass_before_it(tmp_path, monkeypatch):
+    """Another process replaces the failure with a newer one between our directory listing and our read."""
+    ledger = ParityLedger(tmp_path)
+    ledger.record(_entry("fp", True, _ago(hours=3)))
+    failure = ledger.record(_entry("fp", False, _ago(hours=2)))
+    read_bytes = Path.read_bytes
+
+    def pruned_meanwhile(path):
+        if path == failure and failure.exists():
+            monkeypatch.setattr(Path, "read_bytes", read_bytes)
+            ledger.record(_entry("fp", False, _ago(hours=1)))
+            failure.unlink()
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", pruned_meanwhile)
+    assert ledger.active_fingerprints() == set()
+    assert not failure.exists()
