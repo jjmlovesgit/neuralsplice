@@ -52,6 +52,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+MAX_REPLY = 4 * 1024 * 1024
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
+def open_post(url, body, timeout_s):
+    """POST JSON and return the open response. Never forward caller headers or follow redirects."""
+    data = json.dumps(body, allow_nan=False).encode()
+    return _OPENER.open(urllib.request.Request(url, data, {"Content-Type": "application/json"}), timeout=timeout_s)
+
+
 def http_node(*, url, model, timeout_s=120, **options):
     """Full URL of an approved endpoint. Never forward caller headers or follow redirects."""
     parts = urlsplit(url)
@@ -59,15 +69,11 @@ def http_node(*, url, model, timeout_s=120, **options):
         raise ValueError("expected an HTTP(S) endpoint without embedded credentials")
     if not _number(timeout_s) or not 0 < timeout_s <= 3600:
         raise ValueError("invalid endpoint timeout_s")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
     def post(body):
-        data = json.dumps(body, allow_nan=False).encode()
-        request = urllib.request.Request(url, data, {"Content-Type": "application/json"})
-        with opener.open(request, timeout=timeout_s) as response:
-            limit = 4 * 1024 * 1024
-            raw = response.read(limit + 1)
-            if len(raw) > limit:
+        with open_post(url, body, timeout_s) as response:
+            raw = response.read(MAX_REPLY + 1)
+            if len(raw) > MAX_REPLY:
                 raise ValueError("oversized reply")
             return json.loads(raw)
 

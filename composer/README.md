@@ -20,7 +20,7 @@ PYTHONPATH=src python3 -m hccomposer.cli <command>
 | `bench URL MODEL --name N [--kv-file F]` | fits prefill (quadratic in prompt length) and decode (linear in context) from an OpenAI-compatible endpoint; every request starts with a fresh tag so no prefix cache applies. Decode comes from llama.cpp's own generation timings when the server reports them (`decode_clock: server`), otherwise from two requests' wall clocks (`client`), which carries their prefill noise. `--kv-file` also times the engine's KV export and import through llama.cpp slot save and restore of a `--kv-tokens` prompt; the server needs `--slot-save-path` and must serve only this bench. A failed or refused slot action records `kv_error` beside the curve |
 | `plan PLAN.json [--ledger DIR] [--prompt N]` | the winning mode per prompt-length segment, with exact boundaries; a split mode counts only when its latest parity receipt passed (`--assume-active` ignores the ledger) |
 | `parity ...` | runs the same-tokens-first gate between a reference and a candidate endpoint and records the receipt in the ledger; exits 1 when it fails |
-| `route ROUTE.json [--bind H] [--port P]` | serves OpenAI `/v1/completions` and runs each request in the mode the plan picks for its prompt length and `max_tokens`; a mode label as `model` forces that mode |
+| `route ROUTE.json [--bind H] [--port P]` | serves OpenAI `/v1/completions` and runs each request in the mode the plan picks for its prompt length and `max_tokens`; a mode label as `model` forces that mode. `/v1/chat/completions` skips the plan and forwards to the engine that serves `model`; with `"stream": true` it relays that engine's events unchanged as they arrive |
 | `serve ROUTE.json` | starts the OpenAI port from a saved route. A plain engine-only route runs the native `splice-engine-door`: `/v1/models`, `/v1/completions`, `/v1/chat/completions` (streaming included) and `/v1/splice/ready`, routed by model ID, with no planner. A route with a stateful key (`slot_dir`, `relay`, `xkv`, `prefill_node`, `prefix_tokens`, `offload_proof`) or `"specfabric_executor": true` runs the Router, the same surface as `route`. `--spec-url` is refused |
 
 ## Plan file
@@ -91,7 +91,11 @@ edited receipt is detected and ignored.
 `model` is the id that the router sends to that server. `roles` lists what an engine may do, `prefill` and
 `decode` (default: both). A mode that needs a role its engine lacks never routes, so an engine with only `prefill`
 serves only as the prefill half of a split. A request has one string `prompt` and `max_tokens` (default 16); the
-router refuses `stream` and `n_predict`. `GET /v1/models` lists `composer` and every mode label.
+router refuses `stream` and `n_predict` on `/v1/completions`. `GET /v1/models` lists `composer` and every mode label.
+
+A chat stream holds its engine until it ends or the client disconnects. An engine that fails before its first event
+is an HTTP error; one that breaks off later ends the stream with an `error` event and no `[DONE]`. Usage comes only
+when the request sets `"stream_options": {"include_usage": true}`.
 
 For each request, the router probes each server's `/v1/models` (or `/v1/health` for XKV), counts the prompt's tokens with `/tokenize` (on a
 forced mode's own engine first, then on the next healthy engine when one cannot answer), and removes the modes

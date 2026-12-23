@@ -37,17 +37,25 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TypeVar, assert_never
 
-from hccomposer import native_draft, tensorfold, yasakani
+from hccomposer import chat_stream, native_draft, tensorfold, yasakani
 from hccomposer.convcache import ConversationCache
 from hccomposer.engine import KV_SLOT, complete_json, complete_native_json, json_object, positive_count, post_json
-from hccomposer.handoff import HANDOFF_MODEL, HandoffError, HandoffRouter, Node, http_node, stream_frames
+from hccomposer.handoff import (
+    HANDOFF_MODEL,
+    HandoffError,
+    HandoffRouter,
+    Node,
+    http_node,
+    open_post,
+    stream_frames,
+)
 from hccomposer.parity import ParityLedger
 from hccomposer.planfile import load_modes
 from hccomposer.planner import Estimate, Mode, Request, Single, SpecFabric, XKVBridge, choose, estimate
@@ -433,9 +441,9 @@ class Router:
         except HandoffError as error:
             raise RouteError(502, str(error)) from error
 
-    def complete_chat(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        """Forward /v1/chat/completions to the engine that serves the requested
-        model, using that engine's native chat template. Available when no
+    @contextmanager
+    def _chat_engine(self, body: Mapping[str, Any]) -> Generator[tuple[str, Endpoint]]:
+        """Hold the engine that serves the requested model. Available when no
         handoff block is configured; with a handoff block, only the explicit
         'handoff' model is accepted on the chat path, as before."""
         if self.handoff is not None:
@@ -448,32 +456,36 @@ class Router:
         if engine is None:
             raise RouteError(404, f"no engine serves model {model!r}")
         endpoint = self.endpoints[engine]
-        node = http_node(url=f"{endpoint.url}/v1/chat/completions", model=endpoint.model)
-        # Buffer upstream: http_node parses one JSON reply, and the server's SSE
-        # path re-frames it for the caller. A streaming engine reply is SSE text,
-        # which would fail JSON parsing here.
-        forward = {**body, "model": endpoint.model, "stream": False}
+        if not _healthy(endpoint, HEALTH_TIMEOUT_S):
+            raise RouteError(503, f"{engine} not healthy")
+        with ExitStack() as held:
+            try:
+                held.enter_context(self._holding(engine))
+            except ValueError as error:
+                raise RouteError(503, str(error)) from error
+            yield engine, endpoint
 
-        def run() -> dict:
-            if not _healthy(endpoint, HEALTH_TIMEOUT_S):
-                raise RouteError(503, f"{engine} not healthy")
-            with self._holding(engine):
-                try:
-                    answer = node.call(forward)
-                except OSError as error:
-                    # A refused, timed-out or 5xx engine is not the caller's fault.
-                    raise RouteError(502, f"{engine} unreachable: {error}") from error
-                except ValueError as error:
-                    raise RouteError(502, f"{engine} gave an unreadable reply: {error}") from error
-            if (not isinstance(answer, dict) or answer.get("error") is not None
-                    or not isinstance(answer.get("choices"), list) or not answer["choices"]
-                    or not isinstance(answer["choices"][0].get("message"), dict)):
-                # Fail before the SSE headers go out: a 200 without a usable
-                # choice would otherwise die mid-stream.
-                raise RouteError(502, f"{engine} gave a malformed chat reply")
-            return answer
+    def complete_chat(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Forward a chat request to its engine, using that engine's native chat template."""
+        with self._chat_engine(body) as (engine, endpoint):
+            node = http_node(url=f"{endpoint.url}/v1/chat/completions", model=endpoint.model, timeout_s=TIMEOUT_S)
+            try:
+                return chat_stream.checked_answer(node.call({**body, "model": endpoint.model, "stream": False}))
+            except chat_stream.BROKEN as error:
+                # A refused, timed-out, 5xx or unreadable engine is not the caller's fault.
+                raise RouteError(502, f"{engine} failed: {error}") from error
 
-        return run()
+    def stream_chat(self, body: Mapping[str, Any]) -> Generator[bytes]:
+        """The same request as the engine's own SSE events, as they arrive. Failures before the first event raise
+        RouteError. Close the generator to drop the engine call and free the engine."""
+        with self._chat_engine(body) as (engine, endpoint):
+            forward = {**body, "model": endpoint.model, "stream": True}
+            try:
+                response = open_post(f"{endpoint.url}/v1/chat/completions", forward, TIMEOUT_S)
+                with response, closing(chat_stream.relay(response, engine)) as events:
+                    yield from events
+            except chat_stream.BROKEN as error:
+                raise RouteError(502, f"{engine} failed: {error}") from error
 
     def _engine_gap(self, mode: Mode, healthy: set[str]) -> str | None:
         with self._retry_lock:
@@ -1547,15 +1559,15 @@ def make_server(router: Router, bind: str, port: int) -> ThreadingHTTPServer:
             try:
                 if not chat:
                     return self._reply(200, router.complete(body))
-                answer = router.complete_handoff(body) if router.handoff is not None else router.complete_chat(body)
-                if not body.get("stream"):
+                if router.handoff is not None:
+                    answer = router.complete_handoff(body)
+                    if body.get("stream"):
+                        return self._stream(frame.encode() for frame in stream_frames(answer))
                     return self._reply(200, answer)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                for frame in stream_frames(answer):
-                    self.wfile.write(frame.encode())
+                if not body.get("stream"):
+                    return self._reply(200, router.complete_chat(body))
+                with closing(router.stream_chat(body)) as events:
+                    self._stream(events)
             except json.JSONDecodeError as error:
                 self._reply(502, {"error": {"code": 502, "message": f"an engine returned unparseable JSON: {error}"}})
             except RouteError as error:
@@ -1584,6 +1596,19 @@ def make_server(router: Router, bind: str, port: int) -> ThreadingHTTPServer:
                     self._reply(400, {"error": {"code": 400, "message": "keep_tokens must be >= 0"}})
                     return
             self._reply(200, router.gc_sessions(session=session, keep_tokens=keep_tokens))
+
+        def _stream(self, events: Iterator[bytes]) -> None:
+            first = next(events)  # an engine that fails before its first event is still an HTTP error
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(first)
+                for event in events:
+                    self.wfile.write(event)
+            except OSError:
+                pass  # the client left; the caller closes the events, which frees the engine
 
         def _reply(self, status: int, payload: Mapping[str, Any]) -> None:
             data = json.dumps(payload).encode()
