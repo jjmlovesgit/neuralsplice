@@ -141,6 +141,18 @@ def q8_0_unpack(buf: bytes | memoryview, lead_shape: tuple[int, ...], dim: int):
     return d, qs
 
 
+def q8_0_records(d: np.ndarray, qs: np.ndarray) -> np.ndarray | None:
+    """The packed blocks behind (d, qs) while both are still the whole fields of one
+    contiguous array, as a wire receive leaves them. None for anything sliced or copied."""
+    rec = d.base
+    if not isinstance(rec, np.ndarray) or rec is not qs.base or rec.dtype != Q8_0_BLOCK or not rec.flags.c_contiguous:
+        return None
+    start = rec.ctypes.data
+    same = (d.shape, d.strides, d.ctypes.data) == (rec.shape, rec.strides, start) and (
+        qs.shape, qs.strides, qs.ctypes.data) == ((*rec.shape, QK8_0), (*rec.strides, 1), start + 2)
+    return rec if same else None
+
+
 # ---------------------------------------------------------- MLX affine
 # mx.quantize(w, group_size, bits) -> (wq uint32, scales, biases)
 # w ~= scales * q + biases per group; q packed little-end-first into uint32.

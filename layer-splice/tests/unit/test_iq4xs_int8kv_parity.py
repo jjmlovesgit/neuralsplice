@@ -29,12 +29,13 @@ from layersplice.iq4xs_int8kv import (  # noqa: E402
     llama_iq4_xs_dequantize,
     llama_kv_plane_bytes,
     llama_q8_0_dequantize,
+    llama_q8_0_error_bound,
     llama_q8_0_quantize,
     pack_iq4_xs_block,
     round_half_away,
     round_nearest_even,
-    store_i8,
     strata_int8_dequantize,
+    strata_int8_error_bound,
     strata_int8_quantize,
     strata_iq4_xs_dequantize,
     strata_kv_per_cell_bytes,
@@ -44,6 +45,10 @@ from layersplice.iq4xs_int8kv import (  # noqa: E402
 # ib=0 level 33 (dl = d); every other 32-wide block level 32 (dl = 0).
 _SCALES_H = 0xAAAA
 _SCALES_L = bytes((0x01, 0x00, 0x00, 0x00))
+
+
+def f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
 def _golden_iq4_row(scale: float) -> list[float]:
@@ -89,14 +94,63 @@ def test_iq4_xs_negative_level_flips_the_grid():
     assert strata_iq4_xs_dequantize(blob)[0] == pytest.approx(-1.0)
 
 
-def test_q8_0_round_and_int8_wrap_match_host_c_cast():
+def test_rounding_rules_match_c_roundf_and_cuda_rn():
     assert round_half_away(0.5) == 1
     assert round_half_away(-0.5) == -1
     assert round_nearest_even(0.5) == 0
     assert round_nearest_even(-0.5) == 0
     assert round_nearest_even(1.5) == 2
-    assert store_i8(128) == -128
-    assert store_i8(-129) == 127
+
+
+# SHA-256 of the blocks quantize_row_q8_0_ref writes for lcg_row(0x1045, 4096) * 2**exponent, from the
+# loop in llama.cpp fb8774a7 compiled with gcc -O2 -ffp-contract=off. The last two have fp16 subnormal scales.
+GGML_Q8_0 = {
+    0: "0101ea015c1adc47061dc085cfb356dc1ba3753dac2f543b515ad3a375ab7b14",
+    10: "bbb684be60c96397a3fd824463db4036d5a6db7a7ee2005202c19cd7cc0d5f6e",
+    -8: "d945b3e2963359cb28e6ad850c546b4b45be242cc62a039bd970b401ee169079",
+    -14: "bdc2a81832a49bffdb929ed7d09e714a07d98ac56288274ca75dc4773eeb59cb",
+}
+
+
+@pytest.mark.parametrize("exponent", GGML_Q8_0)
+def test_q8_0_bytes_match_compiled_ggml(exponent):
+    row = [value * 2.0**exponent for value in lcg_row(0x1045, 4096)]
+    assert hashlib.sha256(llama_q8_0_quantize(row)).hexdigest() == GGML_Q8_0[exponent]
+
+
+def test_q8_0_peak_keeps_its_sign_when_the_stored_scale_rounds_down():
+    # scale = 1.4 * 2**-24 stores as 2**-24. Dividing by the stored scale gives code 178, which wraps to -78.
+    peak = 127 * 1.4 * 2.0**-24
+    blob = llama_q8_0_quantize([peak, -peak] * 16)
+    assert struct.unpack_from("<2b", blob, 2) == (127, -127)
+
+
+@pytest.mark.parametrize(
+    ("group", "roundtrip", "bound"),
+    [
+        (32, lambda row: llama_q8_0_dequantize(llama_q8_0_quantize(row)), llama_q8_0_error_bound),
+        (64, lambda row: strata_int8_dequantize(*strata_int8_quantize(row)), strata_int8_error_bound),
+    ],
+    ids=["llamacpp", "strata-q4"],
+)
+def test_int8_error_bound_holds_and_is_tight(group, roundtrip, bound):
+    tightest = 0.0
+    for step in range(240):  # peaks from below the smallest fp16 scale to 2**6, at every rounding phase
+        peak = f32(127 * 2.0 ** (-26 + step * 32 / 240))
+        scale = peak / 127
+        # Values halfway between codes are the worst case.
+        row = [peak, *(f32(min(peak, (code * 2 % 127 + 0.5) * scale)) for code in range(group - 1))]
+        error = max(abs(a - b) for a, b in zip(row, roundtrip(row), strict=True))
+        assert error <= bound(peak)
+        tightest = max(tightest, error / bound(peak))
+    assert tightest > 0.99
+    assert bound(0.0) == 0.0
+
+
+def test_q8_0_error_bound_is_a_fixed_share_of_the_peak():
+    for peak in (127 * 2.0**-14, 0.05, 1.0, 37.5, 4096.0):
+        assert llama_q8_0_error_bound(peak) < 0.00443 * peak
+        assert strata_int8_error_bound(peak) < 0.00395 * peak
 
 
 def test_int8_kv_matrix_is_deterministic_and_bounded():
@@ -122,12 +176,11 @@ def test_int8_kv_matrix_is_deterministic_and_bounded():
     assert zeros.nbytes == 34 * (head_dim // 32)
     assert by_key[("strata-q4", "zeros")].nbytes == head_dim + 2 * (head_dim // 64)
 
-    for name in ("ones", "alternating", "lcg"):
-        for engine in ("llamacpp", "strata-q4"):
-            cell = by_key[(engine, name)]
-            limit = max(abs(item) for item in fixtures[name]) / 127.0
-            assert cell.max_abs_err <= limit + 1e-4
-            assert cell.max_cross_err <= 2 * limit + 1e-4
+    for name in fixtures:
+        cells = [by_key[(engine, name)] for engine in ("llamacpp", "strata-q4")]
+        for cell in cells:
+            assert cell.max_abs_err <= cell.err_bound
+            assert cell.max_cross_err <= sum(each.err_bound for each in cells)
 
     llama_quiet = max(
         abs(original - got)
@@ -177,7 +230,7 @@ def test_fp16_scale_matches_numpy_and_rejects_short_rows():
         llama_q8_0_quantize([math.nan] * 32)
 
 
-def test_q8_0_bytes_round_trip_the_wrapped_code():
+def test_q8_0_bytes_round_trip_the_peak_code():
     row = [127.0] * 32
     blob = llama_q8_0_quantize(row)
     assert len(blob) == 34

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .. import rope
+from .. import codecs, rope
 from ..tensor import BF16, F16, F32, MLX_AFFINE, Q8_0, EncodedTensor, walsh_hadamard
 
 _DTYPE_NAME = {"mlx.core.float32": F32, "mlx.core.float16": F16, "mlx.core.bfloat16": BF16}
@@ -123,14 +123,21 @@ def to_mlx(ks: list[EncodedTensor], vs: list[EncodedTensor], dtype=None):
 
 def _float(t: EncodedTensor, mx, dtype):
     """[1, H, S, D] in dtype. Q8_0 in HF order crosses to the device as its int8 codes and f16 scales.
+    Blocks still packed as received cross whole and split there: the host's strided copies of the two
+    fields cost more than the rest of the decode.
     Unrotated, d * q is exact in float32 and rounds once to dtype, which a float16 product also does.
     Rotated, d * q goes through the chunk's Hadamard matrix in float32 (H·H = I), then rounds to dtype."""
     if t.encoding == Q8_0 and t.dim_order == rope.HF:
         n = t.hadamard
         w = dtype if not n and dtype in (mx.float16, mx.float32) else mx.float32
-        qs = mx.array(np.ascontiguousarray(t.data["qs"])).astype(w)
-        d = mx.array(np.ascontiguousarray(t.data["d"])).astype(w)
-        x = qs * d[..., None]
+        d, qs = t.data["d"], t.data["qs"]
+        rec = codecs.q8_0_records(d, qs)
+        if rec is None:
+            qs, d = mx.array(np.ascontiguousarray(qs)), mx.array(np.ascontiguousarray(d))[..., None]
+        else:
+            raw = mx.array(rec.view(np.uint8).reshape(*rec.shape, codecs.Q8_0_BLOCK_BYTES))
+            qs, d = raw[..., 2:].view(mx.int8), raw[..., :2].view(mx.float16)
+        x = qs.astype(w) * d.astype(w)
         if n:
             x = x.reshape(*t.shape[:-1], t.shape[-1] // n, n) @ mx.array(walsh_hadamard(n).T, mx.float32)
         return x.reshape(1, *t.shape).astype(dtype)

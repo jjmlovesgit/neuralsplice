@@ -6,13 +6,17 @@ The numerical paths are transcribed from the engine sources, not from each other
   ``ggml/src/ggml-quants.c`` ``quantize_row_q8_0_ref``, ``dequantize_row_q8_0``,
   ``dequantize_row_iq4_xs`` and ``ggml/src/ggml-common.h`` ``block_q8_0``,
   ``block_iq4_xs``, ``kvalues_iq4nl``. ``roundf`` is half away from zero.
-  Assigning that result to ``int8_t`` wraps, so 128 becomes -128.
+  Codes come from the float32 scale; only the stored scale is rounded to fp16.
 * Strata Q4Lite ``engine/src/q4lite/q4_attn.cu`` ``k_halo_kv_append_i8_slots``
   and ``attn_kv_pool_specs``. INT8 groups are 64 values, the scale is
   ``fp16(amax / 127)``, and ``__float2int_rn`` clamps to [-127, 127].
   IQ4_XS superblocks are the shared GGUF weight layout both workers must
   reconstruct. Strata's consumer expands scales before the nibble walk so a
   transcription error cannot hide behind the llama.cpp loop.
+
+Decoding is exact in float32: a Q8_0 product needs at most 18 significant bits
+and an IQ4_XS product 23. All INT8 KV error is made when quantizing, and
+``llama_q8_0_error_bound`` and ``strata_int8_error_bound`` bound it.
 
 Wire sizes are little-endian, matching the Linux x86_64 workers.
 """
@@ -46,6 +50,11 @@ def f16_bits_to_f32(bits: int) -> float:
     return float(struct.unpack("<e", struct.pack("<H", bits & 0xFFFF))[0])
 
 
+def _f32(value: float) -> float:
+    """Round to float32. Python's float64 +, * and / then round to exactly what C float gives."""
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
 def _finite(values: list[float], group: int, what: str) -> None:
     if len(values) % group:
         raise ValueError(f"{what} length {len(values)} is not a multiple of {group}")
@@ -58,11 +67,6 @@ def round_half_away(value: float) -> int:
     if value >= 0:
         return math.floor(value + 0.5)
     return math.ceil(value - 0.5)
-
-
-def store_i8(code: int) -> int:
-    """gcc/clang conversion of an out-of-range integer to int8_t: low 8 bits."""
-    return ((code + 128) & 0xFF) - 128
 
 
 def round_nearest_even(value: float) -> int:
@@ -81,20 +85,35 @@ def round_nearest_even(value: float) -> int:
 
 
 def llama_q8_0_quantize(values: list[float]) -> bytes:
-    """``quantize_row_q8_0_ref``: groups of 32, fp16 scale, wrapped int8 codes."""
+    """``quantize_row_q8_0_ref``: groups of 32, float32 inverse scale, fp16 stored scale."""
     _finite(values, QK8_0, "llama.cpp q8_0")
     out = bytearray()
     for start in range(0, len(values), QK8_0):
-        group = values[start : start + QK8_0]
-        amax = max(abs(item) for item in group)
-        scale = amax / 127.0
-        bits = f32_to_f16_bits(scale)
-        stored = f16_bits_to_f32(bits)
-        inverse = 0.0 if stored == 0.0 else 1.0 / stored
-        out += struct.pack("<H", bits)
-        for item in group:
-            out.append(store_i8(round_half_away(item * inverse)) & 0xFF)
+        group = [_f32(item) for item in values[start : start + QK8_0]]
+        scale = _f32(max(abs(item) for item in group) / 127.0)
+        inverse = _f32(1.0 / scale) if scale else 0.0
+        codes = (round_half_away(_f32(item * inverse)) for item in group)
+        out += struct.pack("<H32b", f32_to_f16_bits(scale), *codes)
     return bytes(out)
+
+
+def llama_q8_0_error_bound(amax: float) -> float:
+    """Largest ``|x - decoded|`` in a Q8_0 block whose largest magnitude is ``amax``.
+
+    Half a step of the float32 scale, plus 127 times what fp16 storage moves that scale.
+    The two float32 roundings before ``roundf`` shift a code by less than 255 * 2**-24.
+    About 0.0044 * amax while the scale is a normal fp16 (amax >= 127 * 2**-14).
+    """
+    scale = _f32(amax / 127.0)
+    stored = f16_bits_to_f32(f32_to_f16_bits(scale))
+    return scale * (0.5 + 255 * 2**-24) + 127 * abs(scale - stored)
+
+
+def strata_int8_error_bound(amax: float) -> float:
+    """The same bound for a Strata group of 64. Codes come from the stored scale, so its
+    rounding costs nothing until a code clamps at 127."""
+    stored = f16_bits_to_f32(f32_to_f16_bits(amax / 127.0))
+    return max(stored * (0.5 + 128 * 2**-24), amax - 127 * stored)
 
 
 def llama_q8_0_dequantize(blob: bytes) -> list[float]:
@@ -256,16 +275,22 @@ class KvParityCell:
     nbytes: int
     max_abs_err: float
     max_cross_err: float
+    err_bound: float
 
 
-def _plane(values: list[float], engine: str) -> tuple[list[float], int]:
+def _plane(values: list[float], engine: str) -> tuple[list[float], int, float]:
+    """Decoded values, stored bytes, and the largest error bound of any group."""
     if engine == "llamacpp":
         blob = llama_q8_0_quantize(values)
-        return llama_q8_0_dequantize(blob), len(blob)
-    if engine == "strata-q4":
+        decoded, nbytes, group, bound = llama_q8_0_dequantize(blob), len(blob), QK8_0, llama_q8_0_error_bound
+    elif engine == "strata-q4":
         codes, scales = strata_int8_quantize(values)
-        return strata_int8_dequantize(codes, scales), len(codes) + 2 * len(scales)
-    raise ValueError(engine)
+        nbytes = len(codes) + 2 * len(scales)
+        decoded, group, bound = strata_int8_dequantize(codes, scales), STRATA_GROUP, strata_int8_error_bound
+    else:
+        raise ValueError(engine)
+    peaks = (max(map(abs, values[start : start + group])) for start in range(0, len(values), group))
+    return decoded, nbytes, max(map(bound, peaks))
 
 
 def kv_parity_matrix(
@@ -285,11 +310,11 @@ def kv_parity_matrix(
             abs(left - right)
             for left, right in zip(restored["llamacpp"][0], restored["strata-q4"][0], strict=True)
         )
-        for engine, (decoded, nbytes) in restored.items():
+        for engine, (decoded, nbytes, bound) in restored.items():
             error = max(abs(original - got) for original, got in zip(row, decoded, strict=True))
             cells.append(
                 KvParityCell(
-                    engine, "KV", name, n_kv_heads, head_dim, n_tokens, nbytes, error, cross
+                    engine, "KV", name, n_kv_heads, head_dim, n_tokens, nbytes, error, cross, bound
                 )
             )
     return cells
