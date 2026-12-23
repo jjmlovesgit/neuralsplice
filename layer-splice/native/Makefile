@@ -53,7 +53,7 @@ check-prismml:
 	    { echo "ls-worker-prismml requires PrismML llama.cpp and a shared llama-common build" >&2; exit 1; }
 
 ls-worker-prismml: check-prismml
-ls-worker-llamacpp ls-worker-prismml: ls_worker_llamacpp.cpp cuda_verify.h verify_rows.h verify_limit.h draft_pick.h ls_managed.h chonk.h lsp1.o lsp1.h $(LLAMA_SRC)/include/llama.h
+ls-worker-llamacpp ls-worker-prismml: ls_worker_llamacpp.cpp cuda_verify.h verify_rows.h verify_limit.h draft_pick.h ls_llama_kv.h ls_managed.h chonk.h lsp1.o lsp1.h $(LLAMA_SRC)/include/llama.h
 	$(CXX) $(CXXFLAGS) $(call llama_flags,$(LLAMA_SRC)) $(LLAMA_COMMON_FLAGS) -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include -o $@ \
 	    ls_worker_llamacpp.cpp lsp1.o \
 	    -L$(LLAMA_BUILD)/bin $(LLAMA_COMMON_LIBS) -lllama -lggml -lggml-base \
@@ -231,7 +231,7 @@ ls-worker-ane: ls_worker_generic.o ls_ane.o lsp1.o ls_engine.h
 # symlinks them next to the worker so ggml_backend_load_all finds them.
 OLLAMA_BUILD ?= $(HOME)/src/ollama-ls/build/llama-server-cpu
 OLLAMA_SRC = $(OLLAMA_BUILD)/_deps/llama_cpp-src
-ls-worker-ollama: ls_worker_llamacpp.cpp cuda_verify.h verify_rows.h verify_limit.h draft_pick.h ls_managed.h chonk.h lsp1.o lsp1.h $(OLLAMA_SRC)/include/llama.h
+ls-worker-ollama: ls_worker_llamacpp.cpp cuda_verify.h verify_rows.h verify_limit.h draft_pick.h ls_llama_kv.h ls_managed.h chonk.h lsp1.o lsp1.h $(OLLAMA_SRC)/include/llama.h
 	$(CXX) $(CXXFLAGS) $(call llama_flags,$(OLLAMA_SRC)) -I$(OLLAMA_SRC)/include \
 	    -I$(OLLAMA_SRC)/ggml/include -o $@ \
 	    ls_worker_llamacpp.cpp lsp1.o -L$(OLLAMA_BUILD)/bin -lllama -lggml -lggml-base \

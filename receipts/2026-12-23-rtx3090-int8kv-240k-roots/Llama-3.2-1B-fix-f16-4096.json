@@ -1,0 +1,69 @@
+{
+ "model": "Llama-3.2-1B-Instruct-IQ4_XS.gguf",
+ "kv": "f16",
+ "root_n": 4096,
+ "n_ctx": 4608,
+ "ngl": 99,
+ "cold_prefill_ms": [
+  1087.7,
+  167.0,
+  152.6
+ ],
+ "distinct_reference_ids": 116,
+ "snap_ms": 99.2,
+ "snap_status": 0,
+ "restore": [
+  [
+   0,
+   35.3
+  ],
+  [
+   0,
+   31.4
+  ],
+  [
+   0,
+   32.8
+  ],
+  [
+   0,
+   31.9
+  ]
+ ],
+ "rows": 80,
+ "identical": [
+  80,
+  80,
+  80,
+  80
+ ],
+ "restore_after_drop": 1,
+ "restore_after_reset": 1,
+ "private_mib": {
+  "seeded": 187,
+  "parked": 315,
+  "dropped": 197,
+  "parked_again": 325,
+  "reset": 197
+ },
+ "root_stats": {
+  "snaps": 2,
+  "restores": 4,
+  "noop_restores": 0,
+  "drops": 1,
+  "rejected_oom": 0,
+  "bytes_peak": 134267296
+ },
+ "kv_cache": {
+  "type_k": "f16",
+  "type_v": "f16"
+ },
+ "root_mib": 128,
+ "checks": {
+  "snapped": true,
+  "exact": true,
+  "refused_when_gone": true,
+  "drop_releases": true,
+  "reset_releases": true
+ }
+}

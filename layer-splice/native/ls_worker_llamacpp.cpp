@@ -958,8 +958,7 @@ int main(int argc, char ** argv) {
      * switches restore it serially; mutating a sibling can never alias
      * back into the frozen bytes. One root per worker; a new SNAP or a
      * prefix mutation rotates the generation. */
-    std::vector<uint8_t>  root_buf;
-    size_t              root_len = 0;
+    LsLlamaRootImage    root_img;
     llama_pos           root_pos = -1;
     size_t              root_prompt_rows = 0;
     std::vector<uint32_t> root_history;
@@ -1291,7 +1290,7 @@ int main(int argc, char ** argv) {
             auto _r0 = std::chrono::steady_clock::now();
             uint32_t status = 0;
             if (flags & LSP1_ROOT_DROP) {
-                root_buf.clear(); root_len = 0; root_pos = -1; root_history.clear();
+                root_img.release(); root_pos = -1; root_history.clear();
                 root_live = false;
                 root_stats.on_drop();
             } else if (flags & LSP1_ROOT_SNAP) {
@@ -1303,15 +1302,21 @@ int main(int argc, char ** argv) {
                     status = 2;
                     root_stats.on_reject_oom();
                 } else {
-                    if (root_buf.size() < need) root_buf.resize(need);
-                    size_t wr = llama_state_seq_get_data(ctx, root_buf.data(), root_buf.size(), 0);
-                    while (wr == 0 && root_buf.size() < grow_cap) {
-                        root_buf.resize(std::min(grow_cap, root_buf.size() * 2 + 4096));
-                        wr = llama_state_seq_get_data(ctx, root_buf.data(), root_buf.size(), 0);
+                    /* The copy overwrites the old image, so it stops being restorable
+                       here, not when the new one is complete. */
+                    root_pos = -1; root_history.clear(); root_live = false;
+                    size_t wr = 0;
+                    bool room = root_img.reserve(need);
+                    while (room) {
+                        wr = llama_state_seq_get_data(ctx, root_img.data.get(), root_img.cap, 0);
+                        if (wr || root_img.cap >= grow_cap) break;
+                        room = root_img.reserve(std::min(grow_cap, root_img.cap * 2 + 4096));
                     }
-                    if (wr == 0) status = 2;
-                    else {
-                        root_len = wr;
+                    if (wr == 0) {
+                        status = 2;
+                        root_img.release();
+                    } else {
+                        root_img.len = wr;
                         root_pos = pos;
                         root_prompt_rows = prompt_rows;
                         root_history = history;
@@ -1327,13 +1332,13 @@ int main(int argc, char ** argv) {
                 /* The image is immutable truth: restoring always rewrites the
                    seq onto it, whatever the live prefix did since SNAP. A
                    stale/foreign ROOT is a routing-layer (lease) concern. */
-                if (root_pos < 0 || root_len == 0) {
+                if (root_pos < 0 || root_img.len == 0) {
                     status = 1; /* no live root */
                 } else if (pos == root_pos && root_live) {
                     /* Proven still parked on the image: free no-op. */
                     root_stats.on_restore(true);
                 } else {
-                    if (llama_state_seq_set_data(ctx, root_buf.data(), root_len, 0) == 0)
+                    if (llama_state_seq_set_data(ctx, root_img.data.get(), root_img.len, 0) == 0)
                         status = 4;
                     else {
                         pos = root_pos;
@@ -1395,7 +1400,7 @@ int main(int argc, char ** argv) {
                     /* A full reset erases the causal prefix the image covered,
                        and any open COMMIT snapshot window: its bytes describe
                        the old request's state, not the next prompt's. */
-                    root_len = 0; root_pos = -1; root_history.clear();
+                    root_img.release(); root_pos = -1; root_history.clear();
                     snap_pos = -1;
 #endif
                     if (!last && !hop_mode && !lsp1_produce(out, buf.data(), 4, shape, flags, pending_end))
@@ -1415,7 +1420,7 @@ int main(int argc, char ** argv) {
                 prompt_rows = 0;
                 snap_pos = -1;
                 /* A full reset erases the causal prefix the image covered. */
-                root_len = 0; root_pos = -1; root_history.clear();
+                root_img.release(); root_pos = -1; root_history.clear();
 #endif
 #ifdef HAVE_LLAMA_STATE_SEQ
                 lcp_ring.clear();
