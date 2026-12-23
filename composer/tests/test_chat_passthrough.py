@@ -1,14 +1,21 @@
 """Generic chat passthrough: /v1/chat/completions forwards a served model to its
 engine's native chat endpoint when no handoff block is configured."""
+import http.client
 import json
+import threading
 import urllib.request
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+import hccomposer.router as router_module
+from hccomposer import chat_stream
+from hccomposer.handoff import http_node
 from hccomposer.router import RouteError, load_router, make_server
 from test_router import serving
+
+WAIT_S = 30  # only a broken relay waits this long
 
 CHAT = {"model": "coder", "messages": [{"role": "user", "content": "implement the change"}], "max_tokens": 24}
 
@@ -122,8 +129,9 @@ def test_server_serves_chat_and_stream_frames(tmp_path, stack):
         reply = json.load(r)
     assert reply["choices"][0]["message"]["content"] == "done"
     assert calls[-1]["messages"][0]["content"] == "implement the change"
-    assert calls[-1]["stream"] is False  # buffered upstream, re-framed locally
+    assert calls[-1]["stream"] is False
 
+    # This engine ignores "stream" and answers in JSON, so the router frames the reply itself.
     stream = json.dumps({**CHAT, "stream": True}).encode()
     req = urllib.request.Request(f"{url}/v1/chat/completions", stream,
                                  {"Content-Type": "application/json"})
@@ -134,8 +142,6 @@ def test_server_serves_chat_and_stream_frames(tmp_path, stack):
 
 def test_server_accepts_chunked_request_bodies(tmp_path, stack):
     """Modern fetch clients send chunked bodies; the handler must decode them."""
-    import http.client
-
     route, calls, _ = configure(tmp_path, stack)
     router = load_router(route)
     url = stack.enter_context(serving(make_server(router, "127.0.0.1", 0)))
@@ -152,7 +158,8 @@ def test_server_accepts_chunked_request_bodies(tmp_path, stack):
     assert reply.status == 200
     assert parsed["choices"][0]["message"]["content"] == "done"
     assert calls[-1]["messages"][0]["content"] == "implement the change"
-    assert calls[-1]["stream"] is False  # buffered upstream, re-framed locally
+    assert calls[-1]["stream"] is False
+
 
 def _failing_engine(payload=b"boom", status=200):
     """An engine that answers /health but fails the chat POST in one specific way."""
@@ -218,3 +225,169 @@ def test_chat_stream_survives_a_reply_without_usage(tmp_path, stack):
                   if line.startswith("data: ") and line != "data: [DONE]"]
     assert frames[0]["choices"][0]["delta"] == {"role": "assistant", "content": "done"}
     assert frames[-1]["usage"] == {}
+
+
+def chunk(delta, finish=None):
+    choice = {"index": 0, "delta": delta, "finish_reason": finish}
+    return b"data: " + json.dumps({"id": "up-7", "object": "chat.completion.chunk", "created": 5, "model": "coder",
+                                   "choices": [choice]}).encode() + b"\n\n"
+
+
+def _sse_engine(script, calls=None, content_type="text/event-stream; charset=utf-8"):
+    """An engine that streams: `script(write)` produces the reply body."""
+    class Engine(_failing_engine()):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if calls is not None:
+                calls.append(body)
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.end_headers()
+            script(self.wfile.write)
+
+    return Engine
+
+
+@contextmanager
+def streaming(tmp_path, stack, engine, **body):
+    """The route server's reply to a streaming chat request, before any of its body is read."""
+    route, _, _ = configure(tmp_path, stack, engine=engine)
+    router = load_router(route)
+    url = stack.enter_context(serving(make_server(router, "127.0.0.1", 0)))
+    with closing(http.client.HTTPConnection("127.0.0.1", int(url.rsplit(":", 1)[1]), timeout=WAIT_S)) as conn:
+        conn.request("POST", "/v1/chat/completions", json.dumps({**CHAT, "stream": True, **body}))
+        yield router, conn.getresponse()
+
+
+def test_chat_stream_relays_the_engines_events_byte_for_byte(tmp_path, stack):
+    """Tool-call indexes, heartbeats and the usage chunk only survive if nothing re-frames them. vLLM rejects
+    stream_options without stream=true, so both must reach the engine."""
+    calls = []
+    sent = (b": keep-alive\n\n" + chunk({"role": "assistant", "content": ""})
+            + chunk({"tool_calls": [{"index": 1, "id": "t", "function": {"name": "ls", "arguments": "{}"}}]})
+            + b'event: note\r\ndata: {"x": 1}\r\n\r\n' + chunk({}, "tool_calls")
+            + b'data: {"id": "up-7", "choices": [], "usage": {"total_tokens": 9}}\n\n' + b"data: [DONE]\n\n")
+    engine = _sse_engine(lambda write: write(sent), calls)
+    with streaming(tmp_path, stack, engine, model="alias-coder", stream_options={"include_usage": True}) as (_, reply):
+        assert reply.status == 200
+        assert reply.headers.get_content_type() == "text/event-stream"
+        assert reply.read() == sent
+    assert calls == [{**CHAT, "model": "coder", "stream": True, "stream_options": {"include_usage": True}}]
+
+
+def test_chat_stream_delivers_a_delta_while_the_engine_is_still_generating(tmp_path, stack):
+    seen = threading.Event()
+
+    def script(write):
+        write(chunk({"content": "first"}))
+        write(chunk({"content": "second" if seen.wait(WAIT_S) else "the first delta was held back"}))
+        write(chunk({}, "stop") + b"data: [DONE]\n\n")
+
+    with streaming(tmp_path, stack, _sse_engine(script)) as (_, reply):
+        assert b"first" in reply.readline()
+        seen.set()
+        assert b"second" in reply.read()
+
+
+def test_chat_stream_frees_the_engine_when_the_client_leaves(tmp_path, stack):
+    stopped = threading.Event()
+
+    def script(write):
+        try:
+            while not stopped.wait(0.001):
+                write(chunk({"content": "x" * 4096}))
+        except OSError:
+            stopped.set()
+
+    try:
+        with streaming(tmp_path, stack, _sse_engine(script)) as (router, reply):
+            assert router._locks["apple"].locked()
+            reply.readline()
+            reply.close()
+        assert stopped.wait(WAIT_S), "the engine kept generating for a client that left"
+        assert router._locks["apple"].acquire(timeout=WAIT_S), "the engine stayed locked"
+    finally:
+        stopped.set()
+
+
+@pytest.mark.parametrize("engine,why", [
+    (_failing_engine(status=500), "HTTP error"),
+    (_failing_engine(payload=b"<html>oops</html>"), "unparseable JSON"),
+    (_failing_engine(payload=None), "a closed connection"),
+    (_failing_engine(payload=json.dumps({"choices": [{"message": {}}]}).encode()), "a reply without an id"),
+    (_sse_engine(lambda write: None), "no events"),
+    (_sse_engine(lambda write: write(b"data: {\n\n")), "an unparseable event"),
+    (_sse_engine(lambda write: write(b'data: {"error": {"message": "boom"}}\n\n')), "an error event"),
+])
+def test_chat_stream_that_fails_before_its_first_event_is_an_http_error(tmp_path, stack, engine, why):
+    with streaming(tmp_path, stack, engine) as (router, reply):
+        assert reply.status == 502, why
+        assert json.loads(reply.read())["error"]["code"] == 502
+    assert router._locks["apple"].acquire(timeout=WAIT_S)
+
+
+def _cut_chunked(write):
+    write(b"%x\r\n" % len(chunk({"content": "a"})) + chunk({"content": "a"}) + b"\r\nff\r\ndata: {")
+
+
+class _Chunked(_sse_engine(_cut_chunked)):
+    protocol_version = "HTTP/1.1"
+
+    def end_headers(self):
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        super().end_headers()
+
+    def do_GET(self):
+        self.protocol_version = "HTTP/1.0"
+        BaseHTTPRequestHandler.send_response(self, 200)
+        BaseHTTPRequestHandler.end_headers(self)
+        self.wfile.write(b'{"data": []}')
+
+
+@pytest.mark.parametrize("engine", [
+    _sse_engine(lambda write: write(chunk({"content": "a"}))),
+    _sse_engine(lambda write: write(chunk({"content": "a"}) + b'data: {"cho')),
+    _Chunked,
+], ids=["no-done", "half-an-event", "cut-chunked-body"])
+def test_chat_stream_that_breaks_off_ends_in_an_error_event(tmp_path, stack, engine):
+    """The client must not mistake a truncated answer for a finished one, nor find a second status line in it."""
+    with streaming(tmp_path, stack, engine) as (_, reply):
+        first, error, rest = reply.read().split(b"\n\n")
+    assert first + b"\n\n" == chunk({"content": "a"})
+    assert json.loads(error.removeprefix(b"data: "))["error"]["code"] == 502
+    assert rest == b""
+
+
+def test_chat_stream_accepts_done_without_its_blank_line(tmp_path, stack):
+    engine = _sse_engine(lambda write: write(chunk({}, "stop") + b"data: [DONE]"))
+    with streaming(tmp_path, stack, engine) as (_, reply):
+        assert reply.read() == chunk({}, "stop") + b"data: [DONE]\n\n"
+
+
+def test_chat_stream_bounds_one_event(tmp_path, stack, monkeypatch):
+    monkeypatch.setattr(chat_stream, "MAX_REPLY", 512)
+    sent = chunk({"content": "a"}) + b"data: " + b"x" * 600 + b"\n\ndata: [DONE]\n\n"
+    with streaming(tmp_path, stack, _sse_engine(lambda write: write(sent))) as (_, reply):
+        data = reply.read()
+    assert b"oversized event" in data and b"xxx" not in data and b"[DONE]" not in data
+
+
+def test_chat_on_a_quarantined_engine_is_a_503(tmp_path, stack):
+    route, calls, _ = configure(tmp_path, stack)
+    router = load_router(route)
+    router._quarantined.add("apple")
+    for call in (router.complete_chat, lambda body: next(router.stream_chat(body))):
+        with pytest.raises(RouteError) as err:
+            call(CHAT)
+        assert err.value.status == 503
+    assert calls == [] and not router._locks["apple"].locked()
+
+
+def test_a_buffered_chat_gets_the_same_time_as_any_other_engine_call(tmp_path, stack, monkeypatch):
+    """http_node's own default is 120 s, which failed long answers that /v1/completions allowed."""
+    given = []
+    monkeypatch.setattr(router_module, "http_node", lambda **options: given.append(options) or http_node(**options))
+    route, _, _ = configure(tmp_path, stack)
+    load_router(route).complete_chat(CHAT)
+    assert given[0]["timeout_s"] == router_module.TIMEOUT_S
