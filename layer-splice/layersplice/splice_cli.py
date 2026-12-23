@@ -923,6 +923,25 @@ def _parked_root_int8_kv(p: auto_router.ModelProfile, n_ctx: int) -> tuple[int, 
     return None
 
 
+def _iq4_xs_context(p: auto_router.ModelProfile, r: auto_router.Route, args, kv_meta: dict) -> int:
+    """The context for an IQ4_XS GGUF started without --n-ctx: as much of its
+    trained length, up to Strata's default, as free VRAM holds beside the
+    fully offloaded weights. Any draft model or second worker keeps the plain
+    default, because the budget does not know its KV."""
+    if not auto_router.is_iq4_xs(p) or r.engine != "llamacpp" or r.mode != "monolith" or args.alt_target:
+        return args.n_ctx
+    free = gpu_budget.probe_free_vram_bytes()
+    if free is None:
+        return args.n_ctx
+    n_ctx = gpu_budget.context_for(p, free_bytes=free, floor=args.n_ctx, cap=adapters.STRATA_CONTEXT,
+                                   kv_k=kv_meta["k"], kv_v=kv_meta["v"])
+    if n_ctx > args.n_ctx:
+        kv = gpu_budget.kv_ctx_bytes(p, n_ctx, kv_meta["k"], kv_meta["v"])
+        print(f"[splice] IQ4_XS: context {n_ctx} ({kv / (1 << 30):.1f} GiB of {kv_meta['k']} KV) fits "
+              f"{free / (1 << 30):.1f} GiB of free VRAM; --n-ctx overrides", file=sys.stderr)
+    return n_ctx
+
+
 # Deliberate policy, not an admission model: prefer int8/q8_0 KV on
 # strata-q4 once the fp16 KV pool alone reaches 2 GiB. The worker admits on
 # live device/host budgets over the whole visit_prefix image (DF2 included),
@@ -1723,7 +1742,8 @@ def serve(args) -> int:
     except (ValueError, OSError, struct.error) as exc:
         print(f"[splice] invalid model: {exc}", file=sys.stderr)
         return 2
-    if args.n_ctx is None:
+    zero_flag_ctx = args.n_ctx is None
+    if zero_flag_ctx:
         args.n_ctx = auto_router.default_context(p)
     if getattr(args, "chonk_cache_mib", None) is not None and args.n_ctx < 259:
         print("[splice] --chonk-cache-mib requires --n-ctx >= 259", file=sys.stderr)
@@ -1838,6 +1858,8 @@ def serve(args) -> int:
     native_draft_bytes = draft_bytes
     for _spec, _gguf in candidates:
         native_draft_bytes = max(native_draft_bytes, gpu_budget.file_size(_gguf))
+    if zero_flag_ctx and vram_bytes and not (managed or candidates or draft or embedded_mtp):
+        args.n_ctx = _iq4_xs_context(p, r, args, kv_meta)
     if vram_bytes and r.engine != "llamacpp-cpu":
         budgeted = gpu_budget.layers_for(
             p, n_ctx=args.n_ctx, kv_k=kv_meta["k"], kv_v=kv_meta["v"],

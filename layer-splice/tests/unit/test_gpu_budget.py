@@ -186,3 +186,66 @@ def test_layers_for_and_emit_plan_count_wider_v_heads():
            "headroom": 2 << 30, "draft_bytes": 0, "n_ctx": 65536}
     plan = ar.emit_plan(p, r, "t", n_ctx=65536, gpu=gpu)
     assert _ngl(plan["stages"][0]["argv"]) == "25"
+
+
+def _iq4(**kw):
+    # q8_0 KV: 40 layers * 2 heads * 256 wide * 2 planes * 34/32 = 43,520 bytes per token, 10.625 GiB at 262,144.
+    return _prof(**{"n_kv": 2, "head_dim": 256, "size_bytes": 4 << 30, "context_length": 262144, **kw})
+
+
+def _context(p, free_gib):
+    return gpu_budget.context_for(p, free_bytes=int(free_gib * (1 << 30)), floor=8192, cap=262144,
+                                  kv_k="q8_0", kv_v="q8_0")
+
+
+def test_context_for_takes_the_largest_step_that_fits():
+    need = 4 + 10.625 + 2  # weights + KV + headroom
+    assert _context(_iq4(), need) == 262144
+    assert _context(_iq4(), need - 0.01) == 131072
+    assert _context(_iq4(), 4 + 10.625 / 8 + 2) == 32768
+    assert _context(_iq4(), 6) == 8192
+
+
+def test_context_for_stays_within_the_trained_length():
+    assert _context(_iq4(context_length=40960), 80) == 40960
+    assert _context(_iq4(context_length=1 << 20), 80) == 262144
+    assert _context(_iq4(context_length=4096), 80) == 8192
+
+
+@pytest.mark.parametrize("unknown", [
+    {"context_length": 0}, {"n_kv": 0}, {"head_dim": 0}, {"loop_start": 1, "loop_end": 3, "loop_count": 2},
+])
+def test_context_for_never_grows_on_a_guess(unknown):
+    assert _context(_iq4(**unknown), 80) == 8192
+
+
+@pytest.mark.parametrize("reply,free", [
+    ("8135\n", 8135 << 20),
+    ("20000\n512\n", 512 << 20),  # CUDA may number the GPUs differently, so the fullest one decides
+    ("0\n", 0),
+    ("[N/A]\n", None),
+    ("", None),
+])
+def test_probe_free_vram_reads_nvidia_smi(tmp_path, monkeypatch, reply, free):
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text(f"#!/bin/sh\n[ \"$1\" = --query-gpu=memory.free ] && printf '{reply}'\n")
+    smi.chmod(0o755)
+    monkeypatch.delenv("LS_GPU_VRAM_BYTES", raising=False)
+    monkeypatch.setattr(gpu_budget.shutil, "which", lambda name: str(smi))
+    monkeypatch.setattr(gpu_budget, "_sysfs_vram_bytes", lambda root, free=False: None)
+    assert gpu_budget.probe_free_vram_bytes() == free
+
+
+def test_probe_free_vram_env_override(monkeypatch):
+    monkeypatch.setenv("LS_GPU_VRAM_BYTES", str(24 << 30))
+    assert gpu_budget.probe_free_vram_bytes() == 24 << 30
+
+
+def test_sysfs_free_vram_is_the_roomiest_cards_own(tmp_path):
+    for card, total, used in (("card0", 1 << 30, 0), ("card1", 24 << 30, 20 << 30)):
+        dev = tmp_path / card / "device"
+        dev.mkdir(parents=True)
+        (dev / "mem_info_vram_total").write_text(str(total))
+        (dev / "mem_info_vram_used").write_text(str(used))
+    assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) == 4 << 30
+    assert gpu_budget._sysfs_vram_bytes(tmp_path) == 24 << 30

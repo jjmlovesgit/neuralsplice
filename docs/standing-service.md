@@ -44,6 +44,12 @@ splice up MODEL.gguf
 ```
 
 Replace `MODEL.gguf` with your model path. Neural Reflex adapts online.
+
+The context is 8,192 tokens unless you pass `--n-ctx N`. An IQ4_XS model on a
+GPU starts with more: as much of its trained length, up to 262,144, as the free
+VRAM holds beside the weights and 2 GiB of headroom. The startup log prints the
+context it chose. It stays at 8,192 with a draft model or when free VRAM is
+unknown, as on Apple Silicon.
 A faster standalone server can take over the port after the startup trial.
 To require the managed path, use `--meta-weights FILE` for an explicit SPLM
 policy or `--tier2-shm PATH` for a fresh advisory page. Start the optional
