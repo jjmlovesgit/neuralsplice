@@ -71,7 +71,10 @@ On recurrent/hybrid GGUFs (such as Qwen3.5/Qwen3.8 GDN with embedded `draft-mtp`
 `verify_limit=1` by default because multi-row `M>1` GEMM accumulation on recurrent layers
 diverges from single-row `M=1` GEMV logits under strict bitwise parity. That guard stays on
 by default so greedy outputs never drift silently; native `n_rs_seq` rollback or an explicit
-opt-in relaxed-parity mode is tracked separately.
+opt-in relaxed-parity mode is tracked separately. A PTQ1_0 Bonsai whole-model worker with a
+drafter is the exception: startup calibration may admit a wider batch, and it probes a deep
+KV-pad prefix as well as the shallow ones, so a divergence that only shows deep in the cache
+still keeps `verify_limit=1`.
 To check parity without downloading weights, export both paths and run
 `python test_bonsai_live.py` from `layer-splice/native` with the fork's `gguf-py` dependencies installed.
 
