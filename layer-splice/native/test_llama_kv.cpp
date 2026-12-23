@@ -107,12 +107,29 @@ static void test_parked_root_240k_budget_and_accounting() {
     assert(st.rejected_oom == 1);
 }
 
+static void test_parked_root_image_releases_and_reuses() {
+    LsLlamaRootImage img;
+    assert(img.reserve(size_t(8) << 20) && img.cap == (size_t(8) << 20));
+    img.len = img.cap;
+    const uint8_t * block = img.data.get();
+    // A smaller image reuses the block, and the old one is no longer restorable.
+    assert(img.reserve(size_t(1) << 20) && img.data.get() == block && img.len == 0);
+    img.len = size_t(1) << 20;
+    img.release();
+    assert(!img.data && img.cap == 0 && img.len == 0);
+    // A host that cannot supply the block refuses instead of throwing.
+    assert(img.reserve(4096));
+    img.len = 4096;
+    assert(!img.reserve(SIZE_MAX / 4) && !img.data && img.cap == 0 && img.len == 0);
+}
+
 int main() {
     test_kv_type_parsing_and_names();
     test_kv_byte_reduction_240k();
     test_iq4_xs_detection();
     test_exactness_and_flash_attn_gates();
     test_parked_root_240k_budget_and_accounting();
+    test_parked_root_image_releases_and_reuses();
     std::puts("test_llama_kv: all tests passed");
     return 0;
 }

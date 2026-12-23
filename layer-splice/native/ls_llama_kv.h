@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <istream>
+#include <memory>
+#include <new>
 #include <sstream>
 #include <string>
 
@@ -156,6 +158,29 @@ inline size_t ls_llama_snap_growth_cap(size_t need_bytes, size_t host_limit_byte
     if (host_limit_bytes == 0 || need_bytes > host_limit_bytes) return 0;
     return std::min(host_limit_bytes, std::max(need_bytes, LS_LLAMA_LEGACY_GROW_FLOOR));
 }
+
+// Host bytes of one parked root. At 240K that is gigabytes, so a dropped image goes back to the OS and
+// growing frees the old block before taking the new one: the budget above admits one image, not two.
+struct LsLlamaRootImage {
+    std::unique_ptr<uint8_t[]> data;
+    size_t cap = 0;
+    size_t len = 0;  // 0 = nothing parked
+
+    void release() {
+        data.reset();
+        cap = len = 0;
+    }
+    // Room for `need` bytes, or false when the host has none. Whatever was parked is gone either way.
+    bool reserve(size_t need) {
+        len = 0;
+        if (need <= cap) return true;
+        release();
+        data.reset(new (std::nothrow) uint8_t[need]);
+        if (!data) return false;
+        cap = need;
+        return true;
+    }
+};
 
 struct LsLlamaRootStats {
     uint64_t snaps = 0;
