@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -214,8 +215,29 @@ class ParityLedger:
     """Content-addressed receipts: a file's name is the sha256 of its bytes, so edits are detectable.
     A fingerprint is active while its most recent receipt passed."""
 
+    # Retention policy: receipts older than MAX_AGE_S are deleted, then the
+    # oldest surviving receipts are deleted until the ledger fits MAX_BYTES.
+    # Applied on every record() so the cap exists before the first receipt lands.
+    MAX_BYTES = 256 << 20  # 256 MiB
+    MAX_AGE_S = 30 * 24 * 3600  # 30 days
+
     def __init__(self, directory: Path):
         self.directory = directory
+
+    def _prune(self, now: float) -> None:
+        entries = sorted(
+            ((path.stat().st_mtime, path.stat().st_size, path) for path in self.directory.glob("*.json")),
+            key=lambda entry: entry[0],
+        )
+        for mtime, _size, path in entries:
+            if now - mtime > self.MAX_AGE_S:
+                path.unlink(missing_ok=True)
+        remaining = [entry for entry in entries if now - entry[0] <= self.MAX_AGE_S]
+        total = sum(entry[1] for entry in remaining)
+        while remaining and total > self.MAX_BYTES:
+            total -= remaining[0][1]
+            remaining[0][2].unlink(missing_ok=True)
+            remaining.pop(0)
 
     def record(self, receipt: ParityReceipt) -> Path:
         data = canonical_json(asdict(receipt))
@@ -225,6 +247,7 @@ class ParityLedger:
             temp = path.with_suffix(".tmp")
             temp.write_bytes(data)
             temp.replace(path)
+        self._prune(time.time())
         return path
 
     def load(self) -> tuple[list[dict[str, Any]], list[Path]]:

@@ -433,6 +433,48 @@ class Router:
         except HandoffError as error:
             raise RouteError(502, str(error)) from error
 
+    def complete_chat(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Forward /v1/chat/completions to the engine that serves the requested
+        model, using that engine's native chat template. Available when no
+        handoff block is configured; with a handoff block, only the explicit
+        'handoff' model is accepted on the chat path, as before."""
+        if self.handoff is not None:
+            raise RouteError(404, "expected a configured handoff model")
+        model = body.get("model")
+        if not isinstance(model, str) or not model:
+            raise RouteError(400, "model must be a string")
+        engine = next((name for name, ep in self.endpoints.items()
+                       if ep.model == model or model in ep.aliases), None)
+        if engine is None:
+            raise RouteError(404, f"no engine serves model {model!r}")
+        endpoint = self.endpoints[engine]
+        node = http_node(url=f"{endpoint.url}/v1/chat/completions", model=endpoint.model)
+        # Buffer upstream: http_node parses one JSON reply, and the server's SSE
+        # path re-frames it for the caller. A streaming engine reply is SSE text,
+        # which would fail JSON parsing here.
+        forward = {**body, "model": endpoint.model, "stream": False}
+
+        def run() -> dict:
+            if not _healthy(endpoint, HEALTH_TIMEOUT_S):
+                raise RouteError(503, f"{engine} not healthy")
+            with self._holding(engine):
+                try:
+                    answer = node.call(forward)
+                except OSError as error:
+                    # A refused, timed-out or 5xx engine is not the caller's fault.
+                    raise RouteError(502, f"{engine} unreachable: {error}") from error
+                except ValueError as error:
+                    raise RouteError(502, f"{engine} gave an unreadable reply: {error}") from error
+            if (not isinstance(answer, dict) or answer.get("error") is not None
+                    or not isinstance(answer.get("choices"), list) or not answer["choices"]
+                    or not isinstance(answer["choices"][0].get("message"), dict)):
+                # Fail before the SSE headers go out: a 200 without a usable
+                # choice would otherwise die mid-stream.
+                raise RouteError(502, f"{engine} gave a malformed chat reply")
+            return answer
+
+        return run()
+
     def _engine_gap(self, mode: Mode, healthy: set[str]) -> str | None:
         with self._retry_lock:
             quarantined = self._quarantined.copy()
@@ -1461,8 +1503,9 @@ def load_router(path: Path, conversation_cache_mib: float | None = None) -> Rout
 
 
 def make_server(router: Router, bind: str, port: int) -> ThreadingHTTPServer:
-    """Route /v1/completions as usual. With a handoff block, /v1/chat/completions
-    additionally accepts the explicit 'handoff' model (not generic chat passthrough)."""
+    """Route /v1/completions as usual. /v1/chat/completions forwards the
+    requested model to its engine's native chat endpoint. With a handoff
+    block, the chat path accepts only the explicit 'handoff' model instead."""
 
     class Handler(LimitedHandler):
         def do_GET(self) -> None:
@@ -1489,15 +1532,22 @@ def make_server(router: Router, bind: str, port: int) -> ThreadingHTTPServer:
 
         def do_POST(self) -> None:
             self.close_connection = True
-            chat = self.path == "/v1/chat/completions" and router.handoff is not None
+            chat = self.path == "/v1/chat/completions"
             if self.path != "/v1/completions" and not chat:
                 self._reply(404, {"error": {"code": 404, "message": f"no route for {self.path}"}})
                 return
             try:
                 body = self.read_object(RouteError)
+            except json.JSONDecodeError as error:
+                self._reply(400, {"error": {"code": 400, "message": f"the request body is not JSON: {error}"}})
+                return
+            except RouteError as error:
+                self._reply(error.status, {"error": {"code": error.status, "message": str(error)}})
+                return
+            try:
                 if not chat:
                     return self._reply(200, router.complete(body))
-                answer = router.complete_handoff(body)
+                answer = router.complete_handoff(body) if router.handoff is not None else router.complete_chat(body)
                 if not body.get("stream"):
                     return self._reply(200, answer)
                 self.send_response(200)
@@ -1507,7 +1557,7 @@ def make_server(router: Router, bind: str, port: int) -> ThreadingHTTPServer:
                 for frame in stream_frames(answer):
                     self.wfile.write(frame.encode())
             except json.JSONDecodeError as error:
-                self._reply(400, {"error": {"code": 400, "message": f"the request body is not JSON: {error}"}})
+                self._reply(502, {"error": {"code": 502, "message": f"an engine returned unparseable JSON: {error}"}})
             except RouteError as error:
                 self._reply(error.status, {"error": {"code": error.status, "message": str(error)}})
 

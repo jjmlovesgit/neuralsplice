@@ -540,8 +540,13 @@ def test_the_router_lists_composer_and_every_mode(lab):
         models = json.loads(response.read())
     assert [model["id"] for model in models["data"]] == [
         AUTO, "single:apple", "single:b60", XKV, SPEC, "qwen-apple", "qwen-b60"]
-    with pytest.raises(urllib.error.HTTPError, match="404"):
+    # Without a handoff block the chat path forwards by model: a missing model is
+    # a client error (400) and an unknown one has no engine (404).
+    with pytest.raises(urllib.error.HTTPError, match="400"):
         urllib.request.urlopen(f"{url}/v1/chat/completions", data=b"{}", timeout=5)
+    with pytest.raises(urllib.error.HTTPError, match="404"):
+        urllib.request.urlopen(f"{url}/v1/chat/completions",
+                               data=json.dumps({"model": "nobody"}).encode(), timeout=5)
 
 
 class WatchedLock:

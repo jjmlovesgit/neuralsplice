@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
+import time
 from array import array
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 
@@ -419,3 +422,33 @@ def test_gate_default_tie_margin_is_tight():
     import inspect
 
     assert inspect.signature(run_parity_gate).parameters["tie_margin"].default <= 0.1
+
+
+def test_ledger_prunes_by_age_and_size(tmp_path, monkeypatch):
+    from hccomposer.parity import ParityLedger, ParityReceipt
+
+    def make_receipt(fp: str) -> ParityReceipt:
+        return ParityReceipt(
+            mode="single", fingerprint=fp, passed=True, reasons=(),
+            prompts=(), max_new_tokens=1, repeats=1,
+            max_logprob_delta_limit=None, created_at="2026-12-23T00:00:00Z",
+            tool_version="test",
+        )
+
+    ledger = ParityLedger(tmp_path)
+    old = [Path(p) for p in (tmp_path / "a.json", tmp_path / "b.json")]
+    for p in old:
+        p.write_bytes(b"x" * 64)
+    stale = time.time() - ParityLedger.MAX_AGE_S - 60
+    for p in old:
+        os.utime(p, (stale, stale))
+
+    ledger.record(make_receipt("fp"))
+    assert not any(p.exists() for p in old), "expired receipts must be pruned on record"
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+    # size cap: shrink the ledger budget and add a second receipt
+    monkeypatch.setattr(ParityLedger, "MAX_BYTES", 128)
+    ledger.record(make_receipt("fp2"))
+    total = sum(p.stat().st_size for p in tmp_path.glob("*.json"))
+    assert total <= 128

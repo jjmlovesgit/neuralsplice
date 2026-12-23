@@ -238,5 +238,5 @@ def stream_frames(answer):
         {"index": 0, "delta": choice["message"], "finish_reason": None}]}) + "\n\n"
     yield "data: " + json.dumps({**common, "choices": [
         {"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}],
-        "usage": answer["usage"], "handoff": answer["handoff"]}) + "\n\n"
+        "usage": answer.get("usage", {}), "handoff": answer.get("handoff", {})}) + "\n\n"
     yield "data: [DONE]\n\n"
