@@ -149,14 +149,13 @@ static int cuda_verify_limit(ggml_backend_dev_t gpu, const llama_model * model,
     }
     // Probe both sides of the attention tile boundary before admitting the first request.
     // A third probe sits just under a 256-token KV pad boundary deep in the cache
-    // (deep = min(n_ctx/2, 16K, n_ctx-8), then rounded down to boundary-1): batched
-    // VERIFY rows decode against the full KV prefix, so admission at large contexts
-    // must show the same row-wise logits identity with the pad boundary inside the
-    // probed rows, not only at the shallow prefixes the patch was first validated on.
-    // The probes submit as VERIFY does: one physical batch per KV pad block (kv_block_rows).
-    const int deep = std::min<int>({n_ctx / 2, 16384, n_ctx - 8});
-    const int deep_prefix = (deep / 256) * 256 - 1;
-    const int failures = deep_prefix > 255
+    // (verify_deep_prefix): batched VERIFY rows decode against the full KV prefix, so
+    // admission at large contexts must show the same row-wise logits identity with the
+    // pad boundary inside the probed rows, not only at the shallow prefixes the patch
+    // was first validated on. The probes submit as VERIFY does: one physical batch per
+    // KV pad block (kv_block_rows).
+    const int deep_prefix = verify_deep_prefix(n_ctx);
+    const int failures = deep_prefix > 0
         ? cuda_verify_failures(ctx, batch, vocab, {48, 255, deep_prefix}, CUDA_VERIFY_DENSE_ROWS, true)
         : cuda_verify_failures(ctx, batch, vocab, {48, 255}, CUDA_VERIFY_DENSE_ROWS, true);
     llama_memory_clear(llama_get_memory(ctx), true);
@@ -710,7 +709,14 @@ int main(int argc, char ** argv) {
         chan_kv_in.empty() && !model_moe && n_ctx >= 257 && (!draft_spec.empty() || !draft_model.empty()) &&
         !(getenv("LS_CUDA_VERIFY") && atoi(getenv("LS_CUDA_VERIFY")) == 0)) {
         const int width = std::min(draft_n_max + 1, cpu_only ? 3 : CUDA_VERIFY_ROWS);
-        if (!cuda_verify_failures(ctx, batch, n_vocab, {1, 48, 256 - width}, width, true, true))
+        // The hybrid trunk's attention layers pad KV to 256 cells, so the admission
+        // probes the same deep prefix the dense path does: a batched row that only
+        // diverges deep in the cache must still keep verify_limit at 1.
+        const int deep = verify_deep_prefix(n_ctx);
+        const int failures = deep > 0
+            ? cuda_verify_failures(ctx, batch, n_vocab, {1, 48, 256 - width, deep}, width, true, true)
+            : cuda_verify_failures(ctx, batch, n_vocab, {1, 48, 256 - width}, width, true, true);
+        if (!failures)
             verify_limit = width;
         llama_memory_clear(llama_get_memory(ctx), true);
         llama_batch_ext_clear(batch);

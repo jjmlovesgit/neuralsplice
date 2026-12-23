@@ -11,6 +11,17 @@ static constexpr int kv_block_rows(int pos, int n) { return std::min(n, 256 - po
 static_assert(kv_block_rows(1023, 4) == 1 && kv_block_rows(1021, 4) == 3 && kv_block_rows(1024, 4) == 4 &&
               kv_block_rows(0, 2) == 2, "a physical VERIFY ends with the row that fills a pad block");
 
+// The deep probe prefix for a batched-VERIFY admission check: just under a 256-cell KV pad
+// boundary far inside the cache (deep = min(n_ctx/2, 16K, n_ctx-8), rounded down to
+// boundary-1). Batched rows decode against the full KV prefix, so admission at large contexts
+// must show the same row-wise logits identity with the pad boundary inside the probed rows,
+// not only at the shallow prefixes. -1 when the context is too shallow to have one.
+inline int verify_deep_prefix(int n_ctx) {
+    const int deep = std::min<int>({n_ctx / 2, 16384, n_ctx - 8});
+    const int prefix = (deep / 256) * 256 - 1;
+    return prefix > 255 ? prefix : -1;
+}
+
 // A recurrent batch can match every current row but leave a different state for the next token.
 template<class Reset, class Submit, class Logits>
 static int verify_rows(int vocab, std::initializer_list<int> prefixes, int max_rows, bool kv_blocks,
