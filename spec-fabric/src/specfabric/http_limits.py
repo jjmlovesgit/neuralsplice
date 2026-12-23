@@ -36,16 +36,52 @@ class LimitedServer(BoundedThreads, ThreadingHTTPServer):
 class LimitedHandler(BaseHTTPRequestHandler):
     timeout = 30
 
+    def _read_chunked(self, error):
+        """Decode an HTTP/1.1 chunked request body, capped at MAX_BODY."""
+        data = bytearray()
+        while True:
+            size_line = self.rfile.readline(1024)
+            if not size_line or size_line == b"\r\n":
+                raise error(400, "invalid chunked body")
+            try:
+                size = int(size_line.split(b";", 1)[0].strip(), 16)
+            except ValueError as exc:
+                raise error(400, "invalid chunk size") from exc
+            if size == 0:
+                # trailers until the final CRLF
+                while True:
+                    trailer = self.rfile.readline(1024)
+                    if trailer in (b"\r\n", b""):
+                        break
+                break
+            if size < 0 or len(data) + size > MAX_BODY:
+                raise error(413, "invalid body length")
+            chunk = self.rfile.read(size)
+            if len(chunk) != size:
+                raise error(400, "incomplete body")
+            data += chunk
+            if self.rfile.read(2) != b"\r\n":
+                raise error(400, "invalid chunked body")
+        return bytes(data)
+
     def read_object(self, error):
+        transfers = self.headers.get_all("Transfer-Encoding", [])
         lengths = self.headers.get_all("Content-Length", [])
-        if len(lengths) != 1 or "Transfer-Encoding" in self.headers:
-            raise error(400, "one Content-Length required")
-        n = lengths[0]
-        if not (len(n) <= 8 and n.isascii() and n.isdigit() and 0 < int(n) <= MAX_BODY):
-            raise error(413 if n.isdigit() else 400, "invalid body length")
-        data = self.rfile.read(int(n))
-        if len(data) != int(n):
-            raise error(400, "incomplete body")
+        if transfers:
+            if lengths:
+                raise error(400, "both Transfer-Encoding and Content-Length present")
+            if any(t.strip().lower() != "chunked" for t in transfers):
+                raise error(400, "unsupported Transfer-Encoding")
+            data = self._read_chunked(error)
+        else:
+            if len(lengths) != 1:
+                raise error(400, "one Content-Length required")
+            n = lengths[0]
+            if not (len(n) <= 8 and n.isascii() and n.isdigit() and 0 < int(n) <= MAX_BODY):
+                raise error(413 if n.isdigit() else 400, "invalid body length")
+            data = self.rfile.read(int(n))
+            if len(data) != int(n):
+                raise error(400, "incomplete body")
         try:
             body = json.loads(data)
         except (ValueError, RecursionError) as exc:
