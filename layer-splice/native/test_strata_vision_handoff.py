@@ -4,16 +4,20 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+IMAGE = {"type": "image_url", "image_url": {"url": "data:x"}}
 
 
 def _free_port() -> int:
@@ -22,160 +26,105 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _make_upstream(captured: dict) -> HTTPServer:
+@contextlib.contextmanager
+def _door(core: str, name: str, *extra: str, listen_timeout: float = 30):
+    """Run a door and yield its port once it accepts connections."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [
+            core, "serve", "--session", f"{name}-{os.getpid()}", "--listen", f"127.0.0.1:{port}",
+            "--in", "drv2a", "--out", "b2drv", "--chans", "drv2a:u32:1x256;b2drv:u32:1x1x64",
+            "--strata-chat", *extra,
+        ],
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + listen_timeout
+        while True:
+            assert proc.poll() is None, f"door exited with {proc.returncode} before listening"
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                assert time.monotonic() < deadline, f"door never listened on port {port}"
+                time.sleep(0.02)
+        yield port
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+@contextlib.contextmanager
+def _upstream(handler):
+    server = HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+
+
+def _chat(port: int, body: bytes, **headers: str):
+    return urllib.request.urlopen(
+        urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json", **headers},
+        ),
+        timeout=30,
+    )
+
+
+def _user(*content: dict, **extra) -> bytes:
+    return json.dumps({"messages": [{"role": "user", "content": list(content)}], **extra}).encode()
+
+
+def _expect_400(port: int, body: bytes, message: bytes) -> None:
+    try:
+        _chat(port, body)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 400
+        assert message in exc.read()
+    else:
+        raise AssertionError(f"expected 400 with {message!r}")
+
+
+def test_handoff_preserves_body_and_streams(core: str):
+    captured: dict = {}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             return
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length)
             captured["path"] = self.path
-            captured["body"] = body
+            captured["body"] = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             captured["auth"] = self.headers.get("Authorization")  # must stay unset (no credential relay)
-            if json.loads(body).get("stream"):
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                self.wfile.write(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
-                self.wfile.write(b"data: [DONE]\n\n")
-            else:
-                payload = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(payload)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
+            self.wfile.write(b"data: [DONE]\n\n")
 
-    return HTTPServer(("127.0.0.1", 0), Handler)
-
-
-def test_handoff_preserves_body_and_streams(core: str):
-    upstream_box: dict = {}
-    upstream = _make_upstream(upstream_box)
-    up_port = upstream.server_address[1]
-    thread = threading.Thread(target=upstream.serve_forever, daemon=True)
-    thread.start()
-    door_port = _free_port()
-    session = f"vision-handoff-{os.getpid()}"
-    body = {
-        "model": "m",
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "describe"},
-                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,ab"}},
-                ],
-            }
-        ],
-        "stream": True,
-        "max_tokens": 4,
-    }
-    raw = json.dumps(body).encode()
-    proc = subprocess.Popen(
-        [
-            core,
-            "serve",
-            "--session",
-            session,
-            "--listen",
-            f"127.0.0.1:{door_port}",
-            "--in",
-            "drv2a",
-            "--out",
-            "b2drv",
-            "--chans",
-            "drv2a:u32:1x256;b2drv:u32:1x1x64",
-            "--engine",
-            "strata",
-            "--metacontroller",
-            "off",
-            "--managed-decode",
-            "--strata-chat",
-            "--strata-vision-url",
-            f"http://127.0.0.1:{up_port}",
-        ],
-        stderr=subprocess.DEVNULL,
+    raw = _user(
+        {"type": "text", "text": "describe"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,ab"}},
+        model="m", stream=True, max_tokens=4,
     )
-    try:
-        import time
-
-        start = time.monotonic()
-        while time.monotonic() - start < 5:
-            try:
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{door_port}/v1/chat/completions",
-                    data=raw,
-                    headers={"Content-Type": "application/json", "Authorization": "Bearer tok"},
-                )
-                with urllib.request.urlopen(req, timeout=2) as resp:
-                    assert resp.headers.get_content_type() == "text/event-stream"
-                    chunks = resp.read()
-                assert b"data:" in chunks
-                break
-            except OSError:
-                if proc.poll() is not None:
-                    raise AssertionError("door exited before handoff")
-                time.sleep(0.05)
-        else:
-            raise AssertionError("door never answered")
-        assert upstream_box.get("path") == "/v1/chat/completions"
-        assert upstream_box.get("body") == raw
-        assert upstream_box.get("auth") is None
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)
-        upstream.shutdown()
+    with _upstream(Handler) as url, _door(
+        core, "vision-handoff", "--engine", "strata", "--metacontroller", "off", "--managed-decode",
+        "--strata-vision-url", url,
+    ) as port, _chat(port, raw, Authorization="Bearer tok") as resp:
+        assert resp.headers.get_content_type() == "text/event-stream"
+        assert b"data:" in resp.read()
+    assert captured["path"] == "/v1/chat/completions"
+    assert captured["body"] == raw
+    assert captured["auth"] is None
 
 
 def test_unconfigured_image_errors(core: str):
-    door_port = _free_port()
-    proc = subprocess.Popen(
-        [
-            core,
-            "serve",
-            "--session",
-            f"vision-err-{os.getpid()}",
-            "--listen",
-            f"127.0.0.1:{door_port}",
-            "--in",
-            "drv2a",
-            "--out",
-            "b2drv",
-            "--chans",
-            "drv2a:u32:1x256;b2drv:u32:1x1x64",
-            "--strata-chat",
-        ],
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        import time
-
-        time.sleep(0.3)
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{door_port}/v1/chat/completions",
-            data=json.dumps(
-                {
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [{"type": "image_url", "image_url": {"url": "data:x"}}],
-                        }
-                    ]
-                }
-            ).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        try:
-            urllib.request.urlopen(req, timeout=3)
-        except urllib.error.HTTPError as exc:
-            assert exc.code == 400
-            assert b"not configured" in exc.read()
-        else:
-            raise AssertionError("expected 400 for unconfigured vision handoff")
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)
+    with _door(core, "vision-err") as port:
+        _expect_400(port, _user(IMAGE), b"not configured")
 
 
 def test_truncated_upstream_sse_reports_error(core: str):
@@ -190,76 +139,19 @@ def test_truncated_upstream_sse_reports_error(core: str):
             self.wfile.write(b'data: {"choices":[{"delta":{"content":"part"}}]}\n\n')
             self.close_connection = True
 
-    upstream = HTTPServer(("127.0.0.1", 0), TruncHandler)
-    up_port = upstream.server_address[1]
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
-    door_port = _free_port()
-    proc = subprocess.Popen(
-        [
-            core, "serve", "--session", f"trunc-{os.getpid()}", "--listen", f"127.0.0.1:{door_port}",
-            "--in", "drv2a", "--out", "b2drv", "--chans", "drv2a:u32:1x256;b2drv:u32:1x1x64",
-            "--strata-chat", "--strata-vision-url", f"http://127.0.0.1:{up_port}",
-        ],
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        import time
-        time.sleep(0.3)
-        body = json.dumps({
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": "data:x"}}]}],
-            "stream": True,
-        }).encode()
-        with urllib.request.urlopen(
-            urllib.request.Request(
-                f"http://127.0.0.1:{door_port}/v1/chat/completions",
-                data=body,
-                headers={"Content-Type": "application/json"},
-            ),
-            timeout=5,
-        ) as resp:
-            payload = resp.read()
-        assert b"data: [DONE]" not in payload
-        assert b"upstream closed before" in payload
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)
-        upstream.shutdown()
+    with (
+        _upstream(TruncHandler) as url,
+        _door(core, "trunc", "--strata-vision-url", url) as port,
+        _chat(port, _user(IMAGE, stream=True)) as resp,
+    ):
+        payload = resp.read()
+    assert b"data: [DONE]" not in payload
+    assert b"upstream closed before" in payload
 
 
 def test_unsupported_video_errors(core: str):
-    door_port = _free_port()
-    proc = subprocess.Popen(
-        [
-            core, "serve", "--session", f"vid-{os.getpid()}", "--listen", f"127.0.0.1:{door_port}",
-            "--in", "drv2a", "--out", "b2drv", "--chans", "drv2a:u32:1x256;b2drv:u32:1x1x64",
-            "--strata-chat",
-        ],
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        import time
-        time.sleep(0.3)
-        body = json.dumps({
-            "messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "file://x"}}]}],
-        }).encode()
-        try:
-            urllib.request.urlopen(
-                urllib.request.Request(
-                    f"http://127.0.0.1:{door_port}/v1/chat/completions",
-                    data=body,
-                    headers={"Content-Type": "application/json"},
-                ),
-                timeout=3,
-            )
-        except urllib.error.HTTPError as exc:
-            assert exc.code == 400
-            assert b"unsupported multimodal" in exc.read()
-        else:
-            raise AssertionError("expected 400 for video content")
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)
+    with _door(core, "vid") as port:
+        _expect_400(port, _user({"type": "video_url", "video_url": {"url": "file://x"}}), b"unsupported multimodal")
 
 
 def main(argv: list[str]) -> int:
