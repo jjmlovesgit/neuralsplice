@@ -44,6 +44,28 @@ KV_ELEM_BYTES = {
 _MIB = 1024 * 1024
 
 
+def _env_vram_bytes() -> int:
+    try:
+        return max(0, int(os.environ.get("LS_GPU_VRAM_BYTES", "").strip() or 0))
+    except ValueError:
+        return 0
+
+
+def _smi_mib(field: str) -> list[int]:
+    """One nvidia-smi memory field for each GPU; empty without a usable nvidia-smi."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return []
+    try:
+        out = subprocess.run(
+            [smi, f"--query-gpu={field}", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15,
+        )
+        return [int(line.strip().split(".")[0]) for line in out.stdout.strip().splitlines()]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
 def probe_vram_bytes() -> int | None:
     """Total bytes of the primary GPU's dedicated memory, or None.
 
@@ -51,35 +73,33 @@ def probe_vram_bytes() -> int | None:
     then the roomiest amdgpu/xe sysfs pool. Unified-memory parts report no
     dedicated pool and correctly yield None.
     """
-    env = os.environ.get("LS_GPU_VRAM_BYTES", "").strip()
-    if env:
-        try:
-            value = int(env)
-        except ValueError:
-            value = 0
-        if value > 0:
-            return value
-    smi = shutil.which("nvidia-smi")
-    if smi:
-        try:
-            out = subprocess.run(
-                [smi, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=15,
-            )
-            first = out.stdout.strip().splitlines()[0].strip()
-            mib = int(first.split(".")[0])
-            if mib > 0:
-                return mib * _MIB
-        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-            pass
+    if env := _env_vram_bytes():
+        return env
+    mib = _smi_mib("memory.total")
+    if mib and mib[0] > 0:
+        return mib[0] * _MIB
     root = Path("/sys/class/drm")
     if not root.is_dir():
         return None
     return _sysfs_vram_bytes(root)
 
 
-def _sysfs_vram_bytes(root) -> int | None:
-    """Largest mem_info_vram_total under a DRM sysfs root, or None.
+def probe_free_vram_bytes() -> int | None:
+    """Dedicated GPU memory nobody is using right now, or None when unknown.
+
+    With several NVIDIA GPUs this is the fullest one's: CUDA may number them
+    differently from nvidia-smi, so the worker could land on any of them.
+    """
+    if env := _env_vram_bytes():
+        return env
+    if mib := _smi_mib("memory.free"):
+        return min(mib) * _MIB
+    return _sysfs_vram_bytes(Path("/sys/class/drm"), free=True)
+
+
+def _sysfs_vram_bytes(root, free: bool = False) -> int | None:
+    """Largest mem_info_vram_total under a DRM sysfs root, or None. With
+    `free`, what that same card has left.
 
     Linux exposes the VRAM pool at cardN/device/mem_info_vram_total for
     both amdgpu and xe; the amdgpu*/xe* vendor symlinks are a fallback.
@@ -87,7 +107,7 @@ def _sysfs_vram_bytes(root) -> int | None:
     devices = list(root.glob("card[0-9]*/device"))
     for vendor in ("amdgpu", "xe"):
         devices += list(root.glob(f"{vendor}*/device"))
-    best = 0
+    best = (0, 0)
     seen = set()
     for device in devices:
         key = os.path.realpath(device)
@@ -96,10 +116,11 @@ def _sysfs_vram_bytes(root) -> int | None:
         seen.add(key)
         try:
             total = int((device / "mem_info_vram_total").read_text().strip())
+            used = int((device / "mem_info_vram_used").read_text().strip()) if free else 0
         except (OSError, ValueError):
             continue
-        best = max(best, total)
-    return best or None
+        best = max(best, (total, max(0, total - used)))
+    return best[1 if free else 0] or None
 
 
 def file_size(path: str | os.PathLike[str] | None) -> int:
@@ -194,6 +215,25 @@ def gpu_bytes_for(p, ngl: int, n_ctx: int,
     per_token_layer = _kv_per_token_layer(p, kv_k, kv_v)
     kv = int(kv_layers * n_ctx * per_token_layer) if per_token_layer > 0 else 0
     return int(weights) + kv
+
+
+def context_for(p, *, free_bytes: int, floor: int, cap: int,
+                kv_k: str = "f16", kv_v: str = "f16") -> int:
+    """Largest context, halving from min(cap, trained length), whose full
+    offload fits free_bytes with HEADROOM_BYTES to spare; else `floor`.
+
+    An unknown KV size also gives the floor: a context is only raised on
+    numbers. Looped trunks keep a cache per pass, which kv_ctx_bytes() does
+    not count.
+    """
+    n_ctx = min(cap, getattr(p, "context_length", 0) or 0)
+    if kv_ctx_bytes(p, 1, kv_k, kv_v) <= 0 or getattr(p, "is_looped", False):
+        return floor
+    while n_ctx > floor:
+        if gpu_bytes_for(p, p.n_layers + 1, n_ctx, kv_k, kv_v) + HEADROOM_BYTES <= free_bytes:
+            return n_ctx
+        n_ctx //= 2
+    return floor
 
 
 def layers_for(p, *, n_ctx: int, kv_k: str = "f16", kv_v: str = "f16",

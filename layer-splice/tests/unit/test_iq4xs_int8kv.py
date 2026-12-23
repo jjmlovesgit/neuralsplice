@@ -598,3 +598,68 @@ def test_resolve_kv_cache_auto_int8_strata_stale_worker_falls_back(
     with pytest.raises(ValueError, match="does not advertise int8"):
         splice_cli.resolve_kv_cache(
             prof, route, argparse.Namespace(**{**vars(args), "kv_int8": True}), stale)
+
+
+def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates=()):
+    """`splice-door serve` with a 24 GiB card, `free_gib` of it unused, and no --n-ctx unless argv has one."""
+    model = _write_gguf(tmp_path / "model.gguf", file_type=file_type,
+                        extra_kvs=[_gguf_kv_u32("qwen4exp.context_length", 262144)])
+    tool = tmp_path / "tool"
+    tool.write_text("#!/bin/sh\nexit 0\n")
+    tool.chmod(0o755)
+    monkeypatch.setattr(splice_cli, "find_splice_core", lambda: str(tool))
+    monkeypatch.setattr(splice_cli, "find_llama_server", lambda: str(tool))
+    monkeypatch.setattr(splice_cli, "find_tokenizer", lambda: ("", ""))
+    monkeypatch.setattr(splice_cli, "collect_draft_candidates", lambda *a: list(candidates))
+    monkeypatch.setattr(auto_router, "probe_engines", lambda: {"llamacpp": {
+        "spawnable": True, "kind": "bin", "verify": True, "kv_precisions": ("fp16", "int8")}})
+    monkeypatch.setattr(splice_cli.gpu_budget, "probe_vram_bytes", lambda: free_gib and 24 << 30)
+    monkeypatch.setattr(splice_cli.gpu_budget, "probe_free_vram_bytes", lambda: free_gib and free_gib << 30)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert splice_cli.main(["serve", "--model", str(model), "--dry-run", "--no-persist-state", *argv]) == 0
+    doc = json.loads(buf.getvalue())
+    argv = doc["plan"]["stages"][0]["argv"]
+    context = int(argv[argv.index("--n-ctx") + 1])
+    # The prompt channel and the llama-server reference must be sized with the worker.
+    assert doc["plan"]["channels"][0]["shape"] == [1, context]
+    for plain in doc["native_candidates"][:1]:
+        assert plain[plain.index("--ctx-size") + 1] == str(context)
+    return context, doc
+
+
+def test_zero_flag_iq4_xs_serves_a_240k_context(tmp_path, monkeypatch, capsys):
+    context, doc = _dry_run(tmp_path, monkeypatch)
+    assert context == 262144 and doc["native_candidates"]
+    assert doc["kv_cache"] == {"k": "q8_0", "v": "q8_0", "auto": True}
+    argv = doc["plan"]["stages"][0]["argv"]
+    assert int(argv[argv.index("--n-gpu-layers") + 1]) >= 40, "a longer context must not push layers off the card"
+    said = "context 262144 (2.7 GiB of q8_0 KV) fits 24.0 GiB of free VRAM; --n-ctx overrides"
+    assert said in capsys.readouterr().err
+
+
+# This architecture keeps KV on 10 of its 40 layers. At 262,144 tokens that is 2.7 GiB in q8_0 and 5.0 GiB in f16,
+# plus 2 GiB of headroom.
+def test_zero_flag_context_follows_what_is_free_not_what_the_card_has(tmp_path, monkeypatch):
+    assert _dry_run(tmp_path, monkeypatch, free_gib=4)[0] == 131072
+    assert _dry_run(tmp_path, monkeypatch, free_gib=2)[0] == 8192
+
+
+def test_zero_flag_context_counts_the_kv_precision_actually_served(tmp_path, monkeypatch):
+    assert _dry_run(tmp_path, monkeypatch, free_gib=5)[0] == 262144
+    assert _dry_run(tmp_path, monkeypatch, "--kv", "fp16", free_gib=5)[0] == 131072
+
+
+@pytest.mark.parametrize("why,argv,options", [
+    ("the user chose", ["--n-ctx", "4096"], {}),
+    ("not IQ4_XS", [], {"file_type": 15}),
+    ("no VRAM figure", [], {"free_gib": None}),
+    ("a drafter's KV is not in the budget", [], {"candidates": [("draft-dflash2", "/nowhere/d.gguf")]}),
+])
+def test_zero_flag_context_is_left_alone_when(tmp_path, monkeypatch, why, argv, options):
+    assert _dry_run(tmp_path, monkeypatch, *argv, **options)[0] == (4096 if argv else 8192), why
+
+
+def test_zero_flag_context_is_left_alone_with_an_in_worker_drafter(tmp_path, monkeypatch):
+    draft = _write_gguf(tmp_path / "head.gguf")
+    assert _dry_run(tmp_path, monkeypatch, "--draft-spec", "draft-dflash2", "--draft-model", str(draft))[0] == 8192

@@ -94,6 +94,7 @@ class ModelProfile:
     loop_end: int = 0
     loop_count: int = 0
     file_type: int = -1            # GGUF general.file_type; zero means F32
+    context_length: int = 0        # tokens a GGUF was trained for; 0 = unknown
 
     @property
     def is_looped(self) -> bool:
@@ -394,6 +395,7 @@ def profile_gguf(path: str) -> ModelProfile:
             if interval > 1:
                 p.attention_layers = sum(
                     1 for i in range(p.n_layers) if (i + 1) % interval == 0)
+    p.context_length = g("context_length")
     p.head_dim_v = g("attention.value_length", p.head_dim)
     p.rope_theta = float(meta.get(pfx + "rope.freq_base", 0))
     if p.params_total <= 0 and p.size_bytes and cfg["num_hidden_layers"]:
