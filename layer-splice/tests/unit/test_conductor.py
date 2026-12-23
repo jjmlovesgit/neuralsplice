@@ -108,6 +108,50 @@ def test_missed_policy_deadline_falls_back_to_default():
         release.set()
 
 
+def test_a_late_policy_job_blocks_no_one_and_counts_one_miss_per_round():
+    policy = Policy(PROMPT)
+    release = Event()
+    scored = []
+
+    def stalled(x):
+        scored.append(x)
+        if len(scored) == 1:
+            assert release.wait(3)
+        return policy.cpu(x)
+
+    with conductor(stalled) as c:
+        for rounds in (1, 2, 3):  # the first job never lands in time
+            c.begin([3, 7])
+            assert c.commit((8,), 0.1)[1] == DEFAULT
+            assert c.missed == c.live.miss_streak == rounds
+        release.set()
+        c.pending.result(timeout=3)
+        # Its scores belong to round 1, so round 4 must not act on them.
+        assert c.commit((8,), 0.1)[1] == DEFAULT
+        assert len(scored) == 1
+        c.begin([3, 7])
+        c.pending.result(timeout=3)
+        c.commit((8,), 0.1)
+        assert len(scored) == 2 and c.live.miss_streak == 0
+
+
+def test_device_entropy_lands_in_the_same_bin_as_the_reference():
+    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx_lm")
+    from tier2_ane.conductor import ENTROPY_EDGES
+    from tier2_ane.exact_rows import row_entropies
+
+    rng = np.random.default_rng(14)
+    rows = rng.standard_normal((12, 50_000)) * np.linspace(0.1, 9, 12)[:, None]
+    rows[0, 7] = 60  # one certain token
+    rows[1, ::2] = -np.inf  # masked tokens carry no probability
+    got = row_entropies(mx.array(rows.astype(np.float16))).tolist()
+    want = [row_entropy(row) for row in rows.astype(np.float16)]
+    # The narrowest bin is 0.08 nats. MLX's CPU sums run in order and drift about 1e-4 here; Metal's, 1e-5.
+    np.testing.assert_allclose(got, want, rtol=0, atol=1e-3)
+    assert list(np.searchsorted(ENTROPY_EDGES, got)) == list(np.searchsorted(ENTROPY_EDGES, want))
+
+
 def test_consumed_policy_score_drives_the_width():
     policy = Policy(PROMPT)
     scores = np.full(WIDTH, -9.0, dtype=np.float16)

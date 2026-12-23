@@ -27,7 +27,7 @@ from tier2_ane.ane_compiler import DEFAULT_MIL_HWXC
 from tier2_ane.ane_runtime import DEFAULT_LOCK_PATH, _held_lock_fd
 from tier2_ane.backend import bind_banks
 from tier2_ane.branch_mlp import BranchMLP, BranchWorker, emit_mlp
-from tier2_ane.conductor import Conductor, Policy, row_entropy
+from tier2_ane.conductor import Conductor, Policy
 from tier2_ane.horizon import BANDS, Bank, Horizon, verified
 from tier2_ane.horizon_device import AppleConductorBackend, emit, mac_mlp
 from tier2_ane.parity import cache_digest, check_rows, restore
@@ -232,7 +232,7 @@ def decode_conducted(model, prompt, eos, count, conductor, audit=False):
     """Same decode as `decode`; the draft and every scheduling choice come from the conductor."""
     import mlx.core as mx
     from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
-    from tier2_ane.exact_rows import exact_rows
+    from tier2_ane.exact_rows import exact_rows, row_entropies
 
     cache = make_prompt_cache(model)
     if any(type(c) not in (ArraysCache, KVCache) for c in cache):
@@ -256,7 +256,8 @@ def decode_conducted(model, prompt, eos, count, conductor, audit=False):
         else:
             logits = model(mx.array([inputs], dtype=mx.uint32), cache=cache)
         predictions = mx.argmax(logits[0], axis=-1)
-        mx.async_eval(predictions)
+        entropies = row_entropies(logits[0])
+        mx.async_eval(predictions, entropies)
         conductor.begin(history)  # policy + source scoring run inside the verify window
         rows = predictions.tolist()
         # Feed the verify batch's real wall time into the width-cost term.
@@ -267,7 +268,8 @@ def decode_conducted(model, prompt, eos, count, conductor, audit=False):
         committed = verified(draft, rows, eos)
         if not rounds:
             first = clock()
-        ent = row_entropy(np.asarray(logits[0, -1].astype(mx.float32)))
+        # The last committed row. Rows past it condition on rejected proposals.
+        ent = entropies.tolist()[len(committed) - 1]
         conductor.settle(committed, ent)
         offered += len(draft)
         accepted += sum(a == b for a, b in zip(draft, committed, strict=False))

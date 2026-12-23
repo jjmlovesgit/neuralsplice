@@ -90,7 +90,7 @@ def _bin(value: float, edges: Sequence[float]) -> int:
 
 
 def row_entropy(logits_row: np.ndarray) -> float:
-    """Softmax entropy of one committed row, in nats. Exact — this row already exists."""
+    """Softmax entropy of one committed row, in nats. The fp64 reference for exact_rows.row_entropies."""
     logits = np.asarray(logits_row, dtype=np.float64)
     logits -= logits.max()
     p = np.exp(logits)
@@ -267,6 +267,7 @@ class Conductor:
         self.sources = {name: _Source(name, w) for name, w in (sources or {}).items()}
         self.live = LiveStats()
         self.pending = None
+        self._fresh = False  # pending belongs to the current round
         self.ticket = None
         self._offered = None
         self.step_count = 0
@@ -315,27 +316,30 @@ class Conductor:
         return start, clock(), scores
 
     def begin(self, history: Sequence[int]):
-        """Submit the policy score and start every awake source. Call while the GPU verifies."""
-        if self.pending is not None and not self.pending.done():
-            self.missed += 1
-            self.live.miss_streak += 1
-            self.pending = None
-        elif self.pending is not None:
-            self.pending.result()
-            self.pending = None
-        suffix = tuple(history)
+        """Submit the policy score, then start every awake source. Call while the GPU verifies.
+
+        At most one policy job is in flight. A late one still holds the engine, so queueing
+        another behind it would only make the next boundary late too: this round goes without,
+        and commit counts the miss once.
+        """
+        self._fresh = self.pending is None or self.pending.done()
+        if self._fresh:
+            if self.pending is not None:
+                self.pending.result()  # Surface faults even if the last result missed its deadline.
+            # First on the engine: commit never waits for the policy, but it does join a source.
+            self.pending = self.pool.submit(self._score, tuple(history))
         ticket = {}
         for src in self.sources.values():
             if src.awake(self.step_count):
                 ticket[src.name] = src.worker.start(history)
-        self.pending = self.pool.submit(self._score, suffix)
         self.ticket = ticket
         return ticket
 
     def commit(self, committed: Sequence[int], entropy: float) -> tuple[tuple[int, ...], Decision]:
         """Consume the boundary. Returns the next draft and the decision that produced it."""
         self.step_count += 1
-        if self.pending is None or not self.pending.done():
+        fresh, self._fresh = self._fresh, False
+        if not fresh or not self.pending.done():
             self.missed += 1
             self.live.miss_streak += 1
             decision = DEFAULT

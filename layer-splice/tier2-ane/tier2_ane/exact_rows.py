@@ -18,6 +18,14 @@ def _metal_rows():
     )
 
 
+def row_entropies(logits):
+    """Softmax entropy of each row in nats. Submit it with the argmax: the verify then pays no second round trip."""
+    logits = logits.astype(mx.float32)
+    logp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    p = mx.exp(logp)
+    return -mx.where(p > 0, p * logp, 0).sum(axis=-1)
+
+
 def project(layer, x):
     batch, rows, width = x.shape
     n, packed = layer.weight.shape
