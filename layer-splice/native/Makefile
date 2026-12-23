@@ -53,7 +53,7 @@ check-prismml:
 	    { echo "ls-worker-prismml requires PrismML llama.cpp and a shared llama-common build" >&2; exit 1; }
 
 ls-worker-prismml: check-prismml
-ls-worker-llamacpp ls-worker-prismml: ls_worker_llamacpp.cpp cuda_verify.h verify_rows.h draft_pick.h ls_managed.h chonk.h lsp1.o lsp1.h $(LLAMA_SRC)/include/llama.h
+ls-worker-llamacpp ls-worker-prismml: ls_worker_llamacpp.cpp cuda_verify.h verify_rows.h verify_limit.h draft_pick.h ls_managed.h chonk.h lsp1.o lsp1.h $(LLAMA_SRC)/include/llama.h
 	$(CXX) $(CXXFLAGS) $(call llama_flags,$(LLAMA_SRC)) $(LLAMA_COMMON_FLAGS) -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include -o $@ \
 	    ls_worker_llamacpp.cpp lsp1.o \
 	    -L$(LLAMA_BUILD)/bin $(LLAMA_COMMON_LIBS) -lllama -lggml -lggml-base \
@@ -231,7 +231,7 @@ ls-worker-ane: ls_worker_generic.o ls_ane.o lsp1.o ls_engine.h
 # symlinks them next to the worker so ggml_backend_load_all finds them.
 OLLAMA_BUILD ?= $(HOME)/src/ollama-ls/build/llama-server-cpu
 OLLAMA_SRC = $(OLLAMA_BUILD)/_deps/llama_cpp-src
-ls-worker-ollama: ls_worker_llamacpp.cpp cuda_verify.h verify_rows.h draft_pick.h ls_managed.h chonk.h lsp1.o lsp1.h $(OLLAMA_SRC)/include/llama.h
+ls-worker-ollama: ls_worker_llamacpp.cpp cuda_verify.h verify_rows.h verify_limit.h draft_pick.h ls_managed.h chonk.h lsp1.o lsp1.h $(OLLAMA_SRC)/include/llama.h
 	$(CXX) $(CXXFLAGS) $(call llama_flags,$(OLLAMA_SRC)) -I$(OLLAMA_SRC)/include \
 	    -I$(OLLAMA_SRC)/ggml/include -o $@ \
 	    ls_worker_llamacpp.cpp lsp1.o -L$(OLLAMA_BUILD)/bin -lllama -lggml -lggml-base \
@@ -348,6 +348,9 @@ test_strata_q4_worker: test_strata_q4_worker.cpp $(Q4_HEADERS) lsp1.o lsp1.h
 test_llama_kv: test_llama_kv.cpp ls_llama_kv.h
 	$(CXX) $(CXXFLAGS) -o $@ $<
 
+test_verify_limit: test_verify_limit.cpp verify_limit.h
+	$(CXX) $(CXXFLAGS) -o $@ $<
+
 test_q4_prefix: test_q4_prefix.cpp ls_q4_prefix.h ls_q4_images.h ls_q4_kv.h lsp1.h
 	$(CXX) $(CXXFLAGS) -o $@ $<
 
@@ -355,11 +358,12 @@ test_q4_rejection: test_q4_rejection.cpp ls_q4_rejection.h
 	$(CXX) $(CXXFLAGS) -o $@ $<
 
 test: lsp1_echo test_draft_pick test_reflex_price test_managed test_econ_gate test_merlin_head test_merlin_build \
-      test_llama_kv test_strata_worker test_strata_q4_worker test_q4_prefix test_q4_rejection test_tqllm_worker test_tqllm_driver test_spec_tree test_global_kv_tap
+      test_llama_kv test_verify_limit test_strata_worker test_strata_q4_worker test_q4_prefix test_q4_rejection test_tqllm_worker test_tqllm_driver test_spec_tree test_global_kv_tap
 	./test_draft_pick
 	./test_reflex_price
 	./test_managed
 	./test_llama_kv
+	./test_verify_limit
 	./test_econ_gate
 	./test_merlin_head
 	./test_merlin_build
@@ -380,7 +384,7 @@ ls_engine_stub.o: ls_engine_stub.c ls_engine.h lsp1.h
 
 clean:
 	rm -f lsp1.o liblsp1.a liblsp1.so libreflex.so lsp1_echo test_cuda_verify test_aldrise_hooks \
-	    test_draft_pick test_reflex_price test_managed test_llama_kv test_merlin_head test_merlin_build test_strata_worker test_strata_q4_worker test_tqllm_worker test_tqllm_fake_worker \
+	    test_draft_pick test_reflex_price test_managed test_llama_kv test_verify_limit test_merlin_head test_merlin_build test_strata_worker test_strata_q4_worker test_tqllm_worker test_tqllm_fake_worker \
 	    merlin_build test_q4_prefix test_q4_rejection test_global_kv_tap \
 	    ls-worker-* ls_engine_stub.o ls_splash.o ls_nano.o ls_tensorfold.o
 

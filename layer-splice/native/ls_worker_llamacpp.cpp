@@ -26,6 +26,7 @@
 #include "chonk.h"
 #include "econ_gate.h"
 #include "ls_llama_kv.h"
+#include "verify_limit.h"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -693,15 +694,15 @@ int main(int argc, char ** argv) {
 #endif
 
     const bool cpu_only = n_gpu_layers == 0 || !llama_supports_gpu_offload();
-    // CPU repack switches GEMV to GEMM at 4 rows.
     const auto cuda = cpu_only ? nullptr : ggml_backend_dev_by_name("CUDA0");
+    const bool vulkan = !cpu_only && ggml_backend_dev_by_name("Vulkan0");
     // A GPU prefill asks for its last row's logits only, as llama-server does. All rows would also make llama
     // take a Vulkan prompt's 4-row checkpoint tail for a Qwen4 VERIFY and run it in the split mode.
     // draft-mtp taps the final hidden row of EVERY prompt token, so llama refuses a prefill that
     // outputs only its last row ("pooled embedding requires all tokens output").
     const bool prompt_all_rows = chonk_cache || mparams.load_mtp ||
-                                 (!cuda && (cpu_only || !ggml_backend_dev_by_name("Vulkan0")));
-    int verify_limit = cpu_only ? 3 : (cuda ? 1 : 0);
+                                 (!cuda && !vulkan);
+    int verify_limit = ls_start_verify_limit(cpu_only, cuda, vulkan);
     // Recurrent multi-row VERIFY can change later greedy tokens even on CPU.
     if (snap_state || bonsai) verify_limit = 1;
 #if defined(HAVE_LLAMA_PTQ1) && defined(HAVE_LLAMA_STATE_SEQ) && defined(HAVE_LLAMA_TOP2)
