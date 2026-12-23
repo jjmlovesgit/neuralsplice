@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -211,56 +212,80 @@ def fingerprint(config: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json(config)).hexdigest()
 
 
+def _when(receipt: Mapping[str, Any]) -> datetime:
+    """created_at in UTC. An unreadable one can never let a pass outrank a failure."""
+    try:
+        when = datetime.fromisoformat(receipt["created_at"])
+        return when.replace(tzinfo=UTC) if when.tzinfo is None else when.astimezone(UTC)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return (datetime.min if receipt["passed"] else datetime.max).replace(tzinfo=UTC)
+
+
 class ParityLedger:
     """Content-addressed receipts: a file's name is the sha256 of its bytes, so edits are detectable.
-    A fingerprint is active while its most recent receipt passed."""
+    A fingerprint is active while its most recent receipt passed. Recency is the receipt's own created_at,
+    never the file's mtime, which a copy or a clock change rewrites."""
 
-    # Retention policy: receipts older than MAX_AGE_S are deleted, then the
-    # oldest surviving receipts are deleted until the ledger fits MAX_BYTES.
-    # Applied on every record() so the cap exists before the first receipt lands.
+    # Retention, applied on every record(): superseded receipts older than MAX_AGE_S are deleted, then the
+    # oldest superseded ones until the ledger fits MAX_BYTES. Each fingerprint's latest receipt always stays,
+    # even over the cap: losing a pass turns a mode off, and losing a failure lets an older pass turn it on.
     MAX_BYTES = 256 << 20  # 256 MiB
     MAX_AGE_S = 30 * 24 * 3600  # 30 days
 
     def __init__(self, directory: Path):
         self.directory = directory
 
-    def _prune(self, now: float) -> None:
-        entries = sorted(
-            ((path.stat().st_mtime, path.stat().st_size, path) for path in self.directory.glob("*.json")),
-            key=lambda entry: entry[0],
-        )
-        for mtime, _size, path in entries:
-            if now - mtime > self.MAX_AGE_S:
+    def _read(self) -> tuple[dict[Path, dict[str, Any]], dict[Path, int]]:
+        """Intact receipts, oldest first, and the size of every file, tampered ones included."""
+        for attempt in range(10):
+            try:
+                files = {path: path.read_bytes() for path in sorted(self.directory.glob("*.json"))}
+                break
+            except FileNotFoundError:
+                # Another process pruned mid-scan. Skipping the file could hide a failure and show the pass before it.
+                if attempt == 9:
+                    raise
+        receipts = {path: json.loads(data) for path, data in files.items()
+                    if hashlib.sha256(data).hexdigest() == path.stem}
+        # A failure wins a tie; the name settles the rest, so that two pruning processes keep the same file.
+        order = sorted(receipts, key=lambda path: (_when(receipts[path]), not receipts[path]["passed"], path.name))
+        return {path: receipts[path] for path in order}, {path: len(data) for path, data in files.items()}
+
+    def _prune(self, keep: Path) -> None:
+        """Never changes active_fingerprints(), and never deletes `keep`."""
+        receipts, sizes = self._read()
+        latest = {receipt["fingerprint"]: path for path, receipt in receipts.items()}
+        pinned = {keep, *latest.values()}
+        cutoff = datetime.now(UTC) - timedelta(seconds=self.MAX_AGE_S)
+        total = sum(sizes.values())
+        # Tampered files carry no authority and no trusted date. As evidence they go last, and only for space.
+        for path in [*receipts, *(path for path in sizes if path not in receipts)]:
+            expired = path in receipts and _when(receipts[path]) < cutoff
+            if path not in pinned and (expired or total > self.MAX_BYTES):
                 path.unlink(missing_ok=True)
-        remaining = [entry for entry in entries if now - entry[0] <= self.MAX_AGE_S]
-        total = sum(entry[1] for entry in remaining)
-        while remaining and total > self.MAX_BYTES:
-            total -= remaining[0][1]
-            remaining[0][2].unlink(missing_ok=True)
-            remaining.pop(0)
+                total -= sizes[path]
 
     def record(self, receipt: ParityReceipt) -> Path:
         data = canonical_json(asdict(receipt))
         path = self.directory / f"{hashlib.sha256(data).hexdigest()}.json"
         self.directory.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            temp = path.with_suffix(".tmp")
+        # Written even when the file exists: that restores a corrupted receipt, and the new mtime protects a
+        # recurring one from older composers, which prune by mtime.
+        temp = self.directory / f"{path.stem}.{uuid.uuid4().hex}.tmp"
+        try:
             temp.write_bytes(data)
             temp.replace(path)
-        self._prune(time.time())
+        finally:
+            temp.unlink(missing_ok=True)
+        self._prune(keep=path)
         return path
 
     def load(self) -> tuple[list[dict[str, Any]], list[Path]]:
-        receipts, tampered = [], []
-        for path in sorted(self.directory.glob("*.json")):
-            data = path.read_bytes()
-            if hashlib.sha256(data).hexdigest() == path.stem:
-                receipts.append(json.loads(data))
-            else:
-                tampered.append(path)
-        return receipts, tampered
+        """Intact receipts, oldest first, and the paths of tampered ones."""
+        receipts, sizes = self._read()
+        return list(receipts.values()), [path for path in sizes if path not in receipts]
 
     def active_fingerprints(self) -> set[str]:
         receipts, _ = self.load()
-        latest = {r["fingerprint"]: r for r in sorted(receipts, key=lambda r: r["created_at"])}
+        latest = {receipt["fingerprint"]: receipt for receipt in receipts}
         return {fp for fp, receipt in latest.items() if receipt["passed"]}
