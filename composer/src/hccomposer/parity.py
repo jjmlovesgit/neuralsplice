@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -221,10 +222,19 @@ def _when(receipt: Mapping[str, Any]) -> datetime:
         return (datetime.min if receipt["passed"] else datetime.max).replace(tzinfo=UTC)
 
 
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class ParityLedger:
     """Content-addressed receipts: a file's name is the sha256 of its bytes, so edits are detectable.
     A fingerprint is active while its most recent receipt passed. Recency is the receipt's own created_at,
-    never the file's mtime, which a copy or a clock change rewrites."""
+    never the file's mtime, which a copy or a clock change rewrites. The receipts are the only state: an index
+    or a backup to roll back to could restore a fingerprint that has failed since."""
 
     # Retention, applied on every record(): superseded receipts older than MAX_AGE_S are deleted, then the
     # oldest superseded ones until the ledger fits MAX_BYTES. Each fingerprint's latest receipt always stays,
@@ -273,10 +283,15 @@ class ParityLedger:
         # recurring one from older composers, which prune by mtime.
         temp = self.directory / f"{path.stem}.{uuid.uuid4().hex}.tmp"
         try:
-            temp.write_bytes(data)
-            temp.replace(path)
+            with temp.open("wb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
+        # On disk before anything it supersedes is deleted: a failure lost in a crash would leave the older pass.
+        _fsync_dir(self.directory)
         self._prune(keep=path)
         return path
 

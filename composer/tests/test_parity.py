@@ -4,6 +4,7 @@ import hashlib
 import math
 import os
 import random
+import stat
 import time
 from array import array
 from collections.abc import Sequence
@@ -487,6 +488,7 @@ def test_the_latest_receipt_never_expires(tmp_path, monkeypatch, cap):
 
 def test_pruning_never_changes_which_fingerprints_are_active(tmp_path, monkeypatch):
     """Against a history that is never pruned, whatever the order, the mtimes and the cap."""
+    monkeypatch.setattr(os, "fsync", lambda fd: None)  # 960 real ones take most of a minute on a busy disk
     rng, now = random.Random(323), datetime.now(UTC)
     for case in range(40):
         monkeypatch.setattr(ParityLedger, "MAX_BYTES", rng.choice([1, 300, 900, 1 << 20]))
@@ -554,14 +556,14 @@ def test_tampered_files_are_the_last_to_go(tmp_path, monkeypatch):
 
 
 def test_two_writers_of_one_receipt_do_not_share_a_temporary_file(tmp_path, monkeypatch):
-    ledger, receipt, replace = ParityLedger(tmp_path), _entry("fp", True, _ago(hours=1)), Path.replace
+    ledger, receipt, replace = ParityLedger(tmp_path), _entry("fp", True, _ago(hours=1)), os.replace
 
     def second_writer_gets_in_first(temp, path):
-        monkeypatch.setattr(Path, "replace", replace)
+        monkeypatch.setattr(os, "replace", replace)
         ledger.record(receipt)
         return replace(temp, path)
 
-    monkeypatch.setattr(Path, "replace", second_writer_gets_in_first)
+    monkeypatch.setattr(os, "replace", second_writer_gets_in_first)
     assert list(tmp_path.iterdir()) == [] and [ledger.record(receipt)] == list(tmp_path.iterdir())
 
 
@@ -569,10 +571,50 @@ def test_a_failed_write_leaves_nothing_behind(tmp_path, monkeypatch):
     def full(*_):
         raise OSError("no space left on device")
 
-    monkeypatch.setattr(Path, "replace", full)
+    monkeypatch.setattr(os, "replace", full)
     with pytest.raises(OSError, match="no space"):
         ParityLedger(tmp_path).record(_entry("fp", True, _ago(hours=1)))
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_receipt_is_on_disk_before_the_ones_it_supersedes_are_deleted(tmp_path, monkeypatch):
+    """A crash that kept the deletions but lost the new failure, or left it empty, would revive an older pass."""
+    monkeypatch.setattr(ParityLedger, "MAX_BYTES", 1)
+    ledger, steps = ParityLedger(tmp_path), []
+    superseded = ledger.record(_entry("fp", True, _ago(hours=2)))
+    fsync, replace, unlink = os.fsync, os.replace, Path.unlink
+
+    def log_fsync(fd):
+        info = os.fstat(fd)
+        steps.append("sync directory" if stat.S_ISDIR(info.st_mode) else f"sync {info.st_size} bytes")
+        fsync(fd)
+
+    def log_replace(temp, path):
+        steps.append("replace")
+        replace(temp, path)
+
+    def log_unlink(path, missing_ok=False):
+        if path == superseded:
+            steps.append("delete superseded")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "fsync", log_fsync)
+    monkeypatch.setattr(os, "replace", log_replace)
+    monkeypatch.setattr(Path, "unlink", log_unlink)
+    path = ledger.record(_entry("fp", False, _ago(hours=1)))
+    assert steps == [f"sync {path.stat().st_size} bytes", "replace", "sync directory", "delete superseded"]
+
+
+def test_a_leftover_copy_of_a_revoked_pass_is_never_read(tmp_path):
+    """No index, backup or abandoned temporary file may bring back a fingerprint that has failed since."""
+    ledger = ParityLedger(tmp_path)
+    passed = ledger.record(_entry("fp", True, _ago(hours=2)))
+    ledger.record(_entry("fp", False, _ago(hours=1)))
+    for name in ("index.prev", "index.json", f"{passed.stem}.json.prev", f"{passed.stem}.0.tmp"):
+        (tmp_path / name).write_bytes(passed.read_bytes())
+    assert ledger.active_fingerprints() == set()
+    ledger.record(_entry("other", True, _ago(minutes=1)))
+    assert ledger.active_fingerprints() == {"other"}
 
 
 def test_a_receipt_pruned_during_a_read_does_not_expose_the_pass_before_it(tmp_path, monkeypatch):
